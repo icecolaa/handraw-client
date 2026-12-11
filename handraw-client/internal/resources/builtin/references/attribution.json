@@ -1,0 +1,26 @@
+{
+  "Saul Steinberg": {
+    "status": "deceased",
+    "source": "https://en.wikipedia.org/wiki/Saul_Steinberg"
+  },
+  "Edward Gorey": {
+    "status": "deceased",
+    "source": "https://en.wikipedia.org/wiki/Edward_Gorey"
+  },
+  "Charles M. Schulz": {
+    "status": "deceased",
+    "source": "https://en.wikipedia.org/wiki/Charles_M._Schulz"
+  },
+  "Richard Scarry": {
+    "status": "deceased",
+    "source": "https://en.wikipedia.org/wiki/Richard_Scarry"
+  },
+  "Maurice Sendak": {
+    "status": "deceased",
+    "source": "https://en.wikipedia.org/wiki/Maurice_Sendak"
+  },
+  "Dr. Seuss": {
+    "status": "deceased",
+    "source": "https://en.wikipedia.org/wiki/Dr._Seuss"
+  }
+}

@@ -1,0 +1,478 @@
+package server
+
+import (
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"path"
+	"strings"
+
+	"github.com/yang0/handraw-client/internal/appdir"
+	"github.com/yang0/handraw-client/internal/harnesses"
+	"github.com/yang0/handraw-client/internal/resources"
+	"github.com/yang0/handraw-client/internal/settings"
+	"github.com/yang0/handraw-client/internal/store"
+)
+
+func dataRoot() string { return appdir.Root() }
+
+func (s *Server) routes() {
+	m := http.NewServeMux()
+	s.mux = m
+
+	// boot + events
+	m.HandleFunc("GET /api/boot", s.h(s.boot))
+	m.HandleFunc("GET /api/events", s.events.serve)
+
+	// resources (local pack + my own + website community protected catalog #162)
+	m.HandleFunc("GET /api/resources/summary", s.h(s.resSummary))
+	m.HandleFunc("GET /api/resources/community", s.h(s.resCommunity))
+	m.HandleFunc("GET /api/resources/ranking", s.h(s.resRanking))
+	m.HandleFunc("POST /api/resources/community/{code}/unlock", s.h(s.resCommunityUnlock))
+	m.HandleFunc("GET /api/resources/styles", s.h(s.resStyles))
+	m.HandleFunc("GET /api/resources/styles/{id}", s.h(s.resStyle))
+	m.HandleFunc("GET /api/resources/styles/{id}/similar", s.h(s.resSimilar))
+	m.HandleFunc("GET /api/resources/layouts", s.h(s.resLayouts))
+	m.HandleFunc("GET /api/resources/colors", s.h(s.resColors))
+	m.HandleFunc("GET /api/resources/tones", s.h(s.resTones))
+	m.HandleFunc("GET /api/resources/assets", s.h(s.resAssets))
+	m.HandleFunc("GET /api/resources/random", s.h(s.resRandom))
+
+	// extensible galleries (built-in + pack/personal JSON + plugin-contributed + market) (#48, #122)
+	m.HandleFunc("GET /api/galleries", s.h(s.galleryList))
+	m.HandleFunc("GET /api/galleries/market", s.h(s.galleryMarketList))
+	m.HandleFunc("POST /api/galleries/market/sources", s.h(s.galleryMarketAddSource))
+	m.HandleFunc("DELETE /api/galleries/market/sources/{id}", s.h(s.galleryMarketRemoveSource))
+	m.HandleFunc("POST /api/galleries/market/install", s.h(s.galleryPacksInstall))
+	m.HandleFunc("POST /api/galleries/market/{id}/uninstall", s.h(s.galleryPackUninstall))
+	m.HandleFunc("GET /api/galleries/packs", s.h(s.galleryPacksList))
+	m.HandleFunc("POST /api/galleries/packs/install", s.h(s.galleryPacksInstall))
+	m.HandleFunc("POST /api/galleries/packs/{id}/uninstall", s.h(s.galleryPackUninstall))
+	m.HandleFunc("GET /api/galleries/{kind}/items", s.h(s.galleryItems))
+	m.HandleFunc("GET /api/galleries/{kind}/items/{id}", s.h(s.galleryItem))
+	m.HandleFunc("GET /api/galleries/{kind}/items/{id}/image", s.observeMedia("GET /api/galleries/image", s.galleryItemImage))
+	m.HandleFunc("POST /api/galleries/{kind}/items/{id}/materialize", s.h(s.galleryItemMaterialize))
+	m.HandleFunc("GET /api/host/models", s.h(s.hostModelsList))
+	m.HandleFunc("POST /api/host/models/chat", s.h(s.hostModelsChat))
+	m.HandleFunc("GET /api/host/skills", s.h(s.hostSkillsList))
+	m.HandleFunc("GET /api/host/skills/{id}", s.h(s.hostSkillGet))
+	m.HandleFunc("POST /api/host/pick-directory", s.h(s.hostPickDirectory))
+	m.HandleFunc("POST /api/host/galleries/register", s.h(s.hostGalleryRegister))
+	m.HandleFunc("DELETE /api/host/galleries/{kind}", s.h(s.hostGalleryUnregister))
+
+	m.HandleFunc("GET /files/pack/", s.observeMedia("GET /files/pack", s.filePack))
+	m.HandleFunc("GET /files/local", s.observeMedia("GET /files/local", s.fileLocal))
+	m.HandleFunc("GET /files/vault-asset", s.observeMedia("GET /files/vault-asset", s.fileVaultAsset))
+	m.HandleFunc("GET /files/remote", s.observeMedia("GET /files/remote", s.fileRemote))
+	m.HandleFunc("GET /files/plugin/{id}/", s.observeMedia("GET /files/plugin", s.filePlugin))
+	m.HandleFunc("GET /files/dsh-client/{id}", s.observeMedia("GET /files/dsh-client", s.dshClientFile))
+	m.HandleFunc("GET /files/market-icon", s.observeMedia("GET /files/market-icon", s.marketIcon))
+
+	// my styles / layouts / recipes / custom asset categories
+	m.HandleFunc("GET /api/mine/asset-categories", s.h(s.mineAssetCategoriesList))
+	m.HandleFunc("POST /api/mine/asset-categories", s.h(s.mineAssetCategorySave))
+	m.HandleFunc("DELETE /api/mine/asset-categories/{key}", s.h(s.mineAssetCategoryDelete))
+	m.HandleFunc("GET /api/mine/{kind}", s.h(s.mineList))
+	m.HandleFunc("POST /api/mine/{kind}", s.h(s.minePut))
+	m.HandleFunc("DELETE /api/mine/{kind}/{id}", s.h(s.mineDelete))
+	m.HandleFunc("POST /api/mine/sync", s.h(s.mineSync))
+	m.HandleFunc("POST /api/mine/recipes/sync", s.h(s.mineRecipesSync))
+	m.HandleFunc("POST /api/mine/{kind}/{id}/publish", s.h(s.minePublish))
+	m.HandleFunc("POST /api/mine/analyze", s.h(s.mineAnalyze))
+	m.HandleFunc("POST /api/mine/suggest-name", s.h(s.mineSuggestName))
+	m.HandleFunc("POST /api/mine/upload", s.h(s.uploadImage))
+
+	// chat + skills (#58, #60, #69)
+	m.HandleFunc("GET /api/skills", s.h(s.skillList))
+	m.HandleFunc("GET /api/skills/market", s.h(s.skillMarketList))
+	m.HandleFunc("POST /api/skills/market/sources", s.h(s.skillMarketAddSource))
+	m.HandleFunc("DELETE /api/skills/market/sources/{id}", s.h(s.skillMarketRemoveSource))
+	m.HandleFunc("POST /api/skills/market/install", s.h(s.skillMarketInstall))
+	m.HandleFunc("GET /api/skills/discover", s.h(s.skillDiscover))
+	m.HandleFunc("POST /api/skills/import-local", s.h(s.skillImportLocal))
+	m.HandleFunc("POST /api/skills/install", s.h(s.skillInstall))
+	m.HandleFunc("POST /api/skills/check-updates", s.h(s.skillCheckUpdates))
+	m.HandleFunc("POST /api/skills/{id}/update", s.h(s.skillUpdate))
+	m.HandleFunc("PATCH /api/skills/{id}", s.h(s.skillPatch))
+	m.HandleFunc("DELETE /api/skills/{id}", s.h(s.skillRemove))
+	m.HandleFunc("GET /api/mcp/servers", s.h(s.mcpList))
+	m.HandleFunc("GET /api/mcp/discover", s.h(s.mcpDiscover))
+	m.HandleFunc("POST /api/mcp/servers", s.h(s.mcpUpsert))
+	m.HandleFunc("POST /api/mcp/servers/import", s.h(s.mcpImport))
+	m.HandleFunc("DELETE /api/mcp/servers/{id}", s.h(s.mcpDelete))
+	m.HandleFunc("POST /api/mcp/servers/{id}/probe", s.h(s.mcpProbe))
+
+	// create
+	m.HandleFunc("POST /api/prompt", s.h(s.buildPrompt))
+	m.HandleFunc("POST /api/prompt/expand", s.h(s.expandTheme))
+	m.HandleFunc("POST /api/create/inspiration-themes", s.h(s.createInspirationThemes))
+	m.HandleFunc("GET /api/models", s.h(s.models))
+	m.HandleFunc("POST /api/quote", s.h(s.quote))
+	m.HandleFunc("POST /api/generate", s.h(s.generate))
+	m.HandleFunc("POST /api/studio/chat-plan", s.h(s.studioChatPlan))
+	m.HandleFunc("POST /api/series/plan", s.h(s.seriesPlan))
+	m.HandleFunc("POST /api/article/plan", s.h(s.articlePlan))
+	m.HandleFunc("POST /api/article/recommend-styles", s.h(s.articleRecommendStyles))
+	m.HandleFunc("POST /api/article/edit", s.h(s.articleEdit))
+	m.HandleFunc("POST /api/article/ai-approval", s.h(s.articleAIApproval))
+	m.HandleFunc("POST /api/article/compact", s.h(s.articleCompact))
+	m.HandleFunc("GET /api/article/ai-sessions", s.h(s.articleAISessionsList))
+	m.HandleFunc("GET /api/article/ai-sessions/{id}", s.h(s.articleAISessionGet))
+	m.HandleFunc("PUT /api/article/ai-sessions/{id}", s.h(s.articleAISessionPut))
+	m.HandleFunc("DELETE /api/article/ai-sessions/{id}", s.h(s.articleAISessionDelete))
+	m.HandleFunc("POST /api/article/typeset", s.h(s.articleTypeset))
+	m.HandleFunc("POST /api/article/import", s.h(s.articleImport))
+	m.HandleFunc("POST /api/article/export", s.h(s.articleExport))
+	m.HandleFunc("GET /api/article/vault/tree", s.h(s.articleVaultTree))
+	m.HandleFunc("GET /api/article/vault/rules", s.h(s.articleVaultRules))
+	m.HandleFunc("POST /api/article/vault/init-agents", s.h(s.articleVaultInitAgents))
+	m.HandleFunc("POST /api/article/vault/root", s.h(s.articleVaultSetRoot))
+	m.HandleFunc("POST /api/article/vault/vaults", s.h(s.articleVaultAdd))
+	m.HandleFunc("DELETE /api/article/vault/vaults", s.h(s.articleVaultRemove))
+	m.HandleFunc("GET /api/article/vault/file", s.h(s.articleVaultReadFile))
+	m.HandleFunc("GET /api/article/vault/preview", s.h(s.articleVaultPreviewFile))
+	m.HandleFunc("PUT /api/article/vault/file", s.h(s.articleVaultWriteFile))
+	m.HandleFunc("PUT /api/article/vault/meta", s.h(s.articleVaultWriteMeta))
+	m.HandleFunc("POST /api/article/vault/import-image", s.h(s.articleVaultImportImage))
+	m.HandleFunc("DELETE /api/article/vault/file", s.h(s.articleVaultDeleteFile))
+	m.HandleFunc("POST /api/article/vault/mkdir", s.h(s.articleVaultMkdir))
+	m.HandleFunc("POST /api/article/vault/rename", s.h(s.articleVaultRename))
+	m.HandleFunc("POST /api/article/vault/duplicate", s.h(s.articleVaultDuplicate))
+	m.HandleFunc("DELETE /api/article/vault/dir", s.h(s.articleVaultDeleteDir))
+	m.HandleFunc("POST /api/article/vault/reveal", s.h(s.articleVaultReveal))
+	m.HandleFunc("GET /api/article/vault/links", s.h(s.articleVaultLinks))
+	m.HandleFunc("POST /api/article/vault/links/linkify", s.h(s.articleVaultLinkify))
+
+	m.HandleFunc("POST /api/canvas/assistant", s.h(s.canvasAssistant))
+	m.HandleFunc("POST /api/canvas/architect", s.h(s.canvasArchitect))
+	m.HandleFunc("POST /api/canvas/copy", s.h(s.canvasCopy))
+	m.HandleFunc("POST /api/canvas/auto-title", s.h(s.canvasAutoTitle))
+	// Xiaohongshu batch workflow: personas, topic queues, resumable runner (#259)
+	m.HandleFunc("GET /api/canvas/personas", s.h(s.canvasPersonaList))
+	m.HandleFunc("POST /api/canvas/personas", s.h(s.canvasPersonaSave))
+	m.HandleFunc("DELETE /api/canvas/personas/{id}", s.h(s.canvasPersonaDelete))
+	m.HandleFunc("POST /api/canvas/topics/generate", s.h(s.canvasTopicsGenerate))
+	m.HandleFunc("POST /api/canvas/topics/export-file", s.h(s.canvasTopicsExportFile))
+	m.HandleFunc("POST /api/canvas/topics/import-file", s.h(s.canvasTopicsImportFile))
+	m.HandleFunc("GET /api/canvas/batches", s.h(s.canvasBatchList))
+	m.HandleFunc("POST /api/canvas/batch/start", s.h(s.canvasBatchStart))
+	m.HandleFunc("POST /api/canvas/batch/autopilot", s.h(s.canvasBatchAutopilot))
+	m.HandleFunc("GET /api/canvas/batch/{id}", s.h(s.canvasBatchGet))
+	m.HandleFunc("POST /api/canvas/batch/{id}/pause", s.h(s.canvasBatchPause))
+	m.HandleFunc("POST /api/canvas/batch/{id}/resume", s.h(s.canvasBatchResume))
+	m.HandleFunc("POST /api/canvas/batch/{id}/cancel", s.h(s.canvasBatchCancel))
+	m.HandleFunc("PATCH /api/canvas/batch/{id}/items", s.h(s.canvasBatchPatchItems))
+	m.HandleFunc("POST /api/canvas/batch/{id}/items/{topicId}/plan", s.h(s.canvasBatchPlanTopic))
+	m.HandleFunc("POST /api/canvas/batch/{id}/items/{topicId}/run", s.h(s.canvasBatchRunTopic))
+	m.HandleFunc("POST /api/canvas/batch/{id}/items/{topicId}/slides/{slideIndex}/plan", s.h(s.canvasBatchPlanSlide))
+	m.HandleFunc("POST /api/canvas/batch/{id}/items/{topicId}/slides/{slideIndex}/generate", s.h(s.canvasBatchGenerateSlide))
+	m.HandleFunc("POST /api/canvas/batch/{id}/items/{topicId}/retry", s.h(s.canvasBatchRetryTopic))
+	m.HandleFunc("POST /api/canvas/batch/{id}/export-all", s.h(s.canvasBatchExportAll))
+	m.HandleFunc("POST /api/canvas/batch/{id}/export-longstrip", s.h(s.canvasBatchExportLongstrip))
+	// Novel promo workflow: novel analysis, million-word book indexer, consistency bible, anchor sheets (#310, #312)
+	m.HandleFunc("GET /api/canvas/novel/books", s.h(s.canvasNovelBookList))
+	m.HandleFunc("POST /api/canvas/novel/books/import", s.h(s.canvasNovelBookImport))
+	m.HandleFunc("GET /api/canvas/novel/books/{id}", s.h(s.canvasNovelBookGet))
+	m.HandleFunc("PATCH /api/canvas/novel/books/{id}", s.h(s.canvasNovelBookPatch))
+	m.HandleFunc("DELETE /api/canvas/novel/books/{id}", s.h(s.canvasNovelBookDelete))
+	m.HandleFunc("POST /api/canvas/novel/books/{id}/slice", s.h(s.canvasNovelBookSlice))
+	m.HandleFunc("POST /api/canvas/novel/books/{id}/segments/batch-read", s.h(s.canvasNovelBookSegmentsBatchRead))
+	m.HandleFunc("POST /api/canvas/novel/books/{id}/segments/batch-update", s.h(s.canvasNovelBookSegmentsBatchUpdate))
+	m.HandleFunc("GET /api/canvas/novel/bibles", s.h(s.canvasNovelBibleList))
+	m.HandleFunc("POST /api/canvas/novel/bibles", s.h(s.canvasNovelBibleSave))
+	m.HandleFunc("DELETE /api/canvas/novel/bibles/{id}", s.h(s.canvasNovelBibleDelete))
+	m.HandleFunc("POST /api/canvas/novel/bible/batch-plan", s.h(s.canvasNovelBibleBatchPlan))
+	m.HandleFunc("POST /api/canvas/novel/bible/batch-apply", s.h(s.canvasNovelBibleBatchApply))
+	m.HandleFunc("POST /api/canvas/novel/bible/batch-advise", s.h(s.canvasNovelBibleBatchAdvise))
+	m.HandleFunc("POST /api/canvas/novel/chapters/decompose", s.h(s.canvasNovelChaptersDecompose))
+	m.HandleFunc("GET /api/canvas/novel/projects", s.h(s.canvasNovelProjectList))
+	m.HandleFunc("GET /api/canvas/novel/projects/{id}", s.h(s.canvasNovelProjectGet))
+	m.HandleFunc("POST /api/canvas/novel/projects", s.h(s.canvasNovelProjectSave))
+	m.HandleFunc("POST /api/canvas/novel/projects/{id}/sync-chapter", s.h(s.canvasNovelProjectSyncChapter))
+	m.HandleFunc("POST /api/canvas/novel/projects/{id}/delete-asset", s.h(s.canvasNovelProjectDeleteAsset))
+	m.HandleFunc("POST /api/canvas/novel/projects/{id}/switch-style", s.h(s.canvasNovelProjectSwitchStyle))
+	m.HandleFunc("DELETE /api/canvas/novel/projects/{id}", s.h(s.canvasNovelProjectDelete))
+	m.HandleFunc("GET /api/canvas/novel/series-overview", s.h(s.canvasNovelSeriesOverview))
+	m.HandleFunc("POST /api/canvas/novel/series-delete", s.h(s.canvasNovelSeriesDelete))
+	m.HandleFunc("POST /api/canvas/novel/series-rename", s.h(s.canvasNovelSeriesRename))
+	m.HandleFunc("POST /api/canvas/novel/autopilot/start", s.h(s.canvasNovelAutopilotStart))
+	m.HandleFunc("POST /api/canvas/novel/autopilot/stop", s.h(s.canvasNovelAutopilotStop))
+	m.HandleFunc("GET /api/canvas/novel/autopilot/status", s.h(s.canvasNovelAutopilotStatus))
+	m.HandleFunc("POST /api/canvas/novel/analyze", s.h(s.canvasNovelAnalyze))
+	m.HandleFunc("POST /api/canvas/novel/asset-image", s.h(s.canvasNovelAssetImage))
+	m.HandleFunc("POST /api/canvas/novel/asset-status", s.h(s.canvasNovelAssetStatus))
+	// Novel promo motion-comic video synthesis & Volcengine Seed-TTS 2.0 (#340)
+	m.HandleFunc("GET /api/canvas/novel/video/config", s.h(s.canvasNovelVideoConfig))
+	m.HandleFunc("POST /api/canvas/novel/video/secret", s.h(s.canvasNovelVideoSecret))
+	m.HandleFunc("POST /api/canvas/novel/video/design-voices", s.h(s.canvasNovelVideoDesignVoices))
+	m.HandleFunc("POST /api/canvas/novel/video/audition", s.h(s.canvasNovelVideoAudition))
+	m.HandleFunc("GET /api/canvas/novel/video/{batchId}/{topicId}", s.h(s.canvasNovelVideoGet))
+	m.HandleFunc("PUT /api/canvas/novel/video/{batchId}/{topicId}", s.h(s.canvasNovelVideoPut))
+	m.HandleFunc("POST /api/canvas/novel/video/plan", s.h(s.canvasNovelVideoPlan))
+	m.HandleFunc("POST /api/canvas/novel/video/direct-audio", s.h(s.canvasNovelVideoDirectAudio))
+	m.HandleFunc("POST /api/canvas/novel/video/tts", s.h(s.canvasNovelVideoTTS))
+	m.HandleFunc("POST /api/canvas/novel/video/render", s.h(s.canvasNovelVideoRender))
+	m.HandleFunc("POST /api/images/import", s.h(s.uploadImage))
+
+	// docs: articles, canvases (+ sync)
+	m.HandleFunc("GET /api/canvas/projects", s.h(s.canvasProjectsGet))
+	m.HandleFunc("POST /api/canvas/projects/select", s.h(s.canvasProjectsSelect))
+	m.HandleFunc("DELETE /api/canvas/projects", s.h(s.canvasProjectsRemove))
+	m.HandleFunc("GET /api/docs/{kind}", s.h(s.docList))
+	m.HandleFunc("GET /api/docs/{kind}/{id}", s.h(s.docGet))
+	m.HandleFunc("PUT /api/docs/{kind}/{id}", s.h(s.docPut))
+	m.HandleFunc("DELETE /api/docs/{kind}/{id}", s.h(s.docDelete))
+	m.HandleFunc("POST /api/canvas/sync", s.h(s.canvasSync))
+
+	// works
+	// posts (#164): finished social notes (images + copy)
+	m.HandleFunc("GET /api/posts", s.h(s.postList))
+	m.HandleFunc("POST /api/posts", s.h(s.postCreate))
+	m.HandleFunc("POST /api/posts/assemble", s.h(s.postAssemble))
+	m.HandleFunc("GET /api/posts/{id}", s.h(s.postGet))
+	m.HandleFunc("PUT /api/posts/{id}", s.h(s.postUpdate))
+	m.HandleFunc("DELETE /api/posts/{id}", s.h(s.postDelete))
+	m.HandleFunc("POST /api/posts/{id}/export", s.h(s.postExport))
+	m.HandleFunc("GET /api/works", s.h(s.works))
+	m.HandleFunc("GET /api/works/{id}", s.h(s.work))
+	m.HandleFunc("PATCH /api/works/{id}", s.h(s.workPatch))
+	m.HandleFunc("DELETE /api/works/{id}", s.h(s.workDelete))
+	m.HandleFunc("POST /api/works/batch-delete", s.h(s.worksBatchDelete))
+	m.HandleFunc("POST /api/works/restore", s.h(s.worksRestore))
+	m.HandleFunc("POST /api/works/open-trash", s.h(s.workOpenTrash))
+	m.HandleFunc("POST /api/works/{id}/publish", s.h(s.workPublish))
+	m.HandleFunc("POST /api/works/{id}/export", s.h(s.workExport))
+	m.HandleFunc("POST /api/works/{id}/refetch", s.h(s.workRefetch))
+	m.HandleFunc("POST /api/works/reveal-dir", s.h(s.workRevealDir))
+	m.HandleFunc("POST /api/works/{id}/reveal", s.h(s.workReveal))
+	m.HandleFunc("POST /api/images/{id}/retry", s.h(s.imageRetry))
+	m.HandleFunc("POST /api/images/{id}/cancel", s.h(s.imageCancel))
+	m.HandleFunc("POST /api/images/{id}/copy", s.h(s.imageCopy))
+	m.HandleFunc("GET /api/queue", s.h(s.queue))
+
+	// inspirations vault, AI organize, custom folders, prompt unlock & Chrome clipper (#73, #88, #99)
+	m.HandleFunc("GET /api/inspirations", s.h(s.inspirationsList))
+	m.HandleFunc("POST /api/inspirations", s.h(s.inspirationsCreate))
+	m.HandleFunc("POST /api/inspirations/fetch-url", s.h(s.inspirationsFetchURL))
+	m.HandleFunc("POST /api/inspirations/folders", s.h(s.inspirationsFolderCreate))
+	m.HandleFunc("PATCH /api/inspirations/folders", s.h(s.inspirationsFolderRename))
+	m.HandleFunc("DELETE /api/inspirations/folders", s.h(s.inspirationsFolderDelete))
+	m.HandleFunc("POST /api/inspirations/batch-folder", s.h(s.inspirationsBatchFolder))
+	m.HandleFunc("POST /api/inspirations/batch-delete", s.h(s.inspirationsBatchDelete))
+	m.HandleFunc("PATCH /api/inspirations/{id}", s.h(s.inspirationsPatch))
+	m.HandleFunc("DELETE /api/inspirations/{id}", s.h(s.inspirationsDelete))
+	m.HandleFunc("GET /api/inspirations/clip/ping", s.h(s.inspirationsClipPing))
+	m.HandleFunc("POST /api/inspirations/clip", s.h(s.inspirationsClip))
+	m.HandleFunc("POST /api/inspirations/{id}/refetch-image", s.h(s.inspirationsRefetchImage))
+	m.HandleFunc("POST /api/inspirations/{id}/organize", s.h(s.inspirationsOrganize))
+	m.HandleFunc("POST /api/inspirations/{id}/publish", s.h(s.inspirationsPublish))
+	m.HandleFunc("POST /api/inspirations/sync-published", s.h(s.inspirationsSyncPublished))
+	m.HandleFunc("POST /api/inspirations/materialize-refs", s.h(s.inspirationsMaterializeRefs))
+	m.HandleFunc("POST /api/settings/clip-token/rotate", s.h(s.clipTokenRotate))
+	m.HandleFunc("POST /api/settings/clipper/prepare", s.h(s.clipperPrepare))
+
+	// multi-platform browser publisher extension ("手绘风多平台发布助手") + direct site API (#279)
+	m.HandleFunc("POST /api/settings/publisher/prepare", s.h(s.publisherPrepare))
+	m.HandleFunc("POST /api/settings/publish-token/rotate", s.h(s.publishTokenRotate))
+	m.HandleFunc("GET /api/publisher/ping", s.h(s.publisherPing))
+	m.HandleFunc("GET /api/publisher/status", s.h(s.publisherStatus))
+	m.HandleFunc("GET /api/publisher/handraw-boards", s.h(s.publisherHandrawBoards))
+	m.HandleFunc("POST /api/publisher/check-auth", s.h(s.publisherCheckAuth))
+	m.HandleFunc("POST /api/publisher/jobs", s.h(s.publisherCreateJob))
+	m.HandleFunc("GET /api/publisher/jobs/{id}", s.h(s.publisherGetJob))
+	m.HandleFunc("GET /api/publisher/jobs/{id}/media/{idx}", s.publisherJobMedia)
+	m.HandleFunc("GET /api/publisher/history", s.h(s.publisherHistory))
+	m.HandleFunc("GET /api/publisher/ws", s.publisherWS)
+
+	// account + site
+	m.HandleFunc("GET /api/deeplink/pending", s.h(s.pendingDeepLinkGet))
+	m.HandleFunc("GET /api/account", s.h(s.account))
+	m.HandleFunc("POST /api/account/login", s.h(s.loginStart))
+	m.HandleFunc("GET /api/account/login", s.h(s.loginStatus))
+	m.HandleFunc("POST /api/account/login/cancel", s.h(s.loginCancel))
+	m.HandleFunc("POST /api/account/logout", s.h(s.logout))
+	m.HandleFunc("GET /api/account/balance", s.h(s.balance))
+	m.HandleFunc("POST /api/account/checkin", s.h(s.accountCheckin))
+	m.HandleFunc("GET /api/account/level", s.h(s.accountLevel))
+	m.HandleFunc("GET /api/site/collections", s.h(s.siteCollections))
+	m.HandleFunc("POST /api/site/collections/toggle", s.h(s.siteCollectionsToggle))
+	m.HandleFunc("POST /api/site/interactions/like", s.h(s.siteInteractionsLike))
+	m.HandleFunc("GET /api/site/history", s.h(s.siteHistory))
+	m.HandleFunc("DELETE /api/site/history", s.h(s.siteHistoryClear))
+	m.HandleFunc("DELETE /api/site/history/{id}", s.h(s.siteHistoryDelete))
+	m.HandleFunc("GET /api/site/discover", s.h(s.siteDiscover))
+	m.HandleFunc("GET /api/site/windvane", s.h(s.siteWindvane))
+	m.HandleFunc("GET /api/site/works/{id}", s.h(s.siteWorkDetail))
+	m.HandleFunc("POST /api/site/works/{id}/unlock", s.h(s.siteWorkUnlock))
+	m.HandleFunc("GET /api/site/inspirations", s.h(s.siteInspirationsFeed))
+	m.HandleFunc("GET /api/site/inspirations/{id}", s.h(s.siteInspirationDetail))
+	m.HandleFunc("POST /api/site/inspirations/{id}/unlock", s.h(s.siteInspirationUnlock))
+	m.HandleFunc("GET /api/site/inspirations/{id}/comments", s.h(s.siteInspirationCommentsList))
+	m.HandleFunc("POST /api/site/inspirations/{id}/comments", s.h(s.siteInspirationCommentCreate))
+	m.HandleFunc("GET /api/site/creator-earnings", s.h(s.siteCreatorEarnings))
+	m.HandleFunc("POST /api/site/history/{id}/download", s.h(s.siteHistoryDownload))
+	m.HandleFunc("POST /api/open", s.h(s.open))
+
+	// settings, providers, harnesses, plugins, updates
+	m.HandleFunc("GET /api/auto-share", s.h(s.autoShareList))
+	m.HandleFunc("GET /api/auto-share/scan-preview", s.h(s.autoShareScanPreview))
+	m.HandleFunc("POST /api/auto-share/scan", s.h(s.autoShareScanNow))
+	m.HandleFunc("POST /api/auto-share/skip-all", s.h(s.autoShareSkipAll))
+	m.HandleFunc("POST /api/auto-share/{id}/skip", s.h(s.autoShareSkip))
+	m.HandleFunc("POST /api/auto-share/{id}/now", s.h(s.autoSharePublishNow))
+	m.HandleFunc("POST /api/auto-share/{id}/retry", s.h(s.autoShareRetry))
+	m.HandleFunc("DELETE /api/auto-share/history", s.h(s.autoShareClearHistory))
+	m.HandleFunc("DELETE /api/auto-share/{id}", s.h(s.autoShareDeleteItem))
+	m.HandleFunc("GET /api/settings", s.h(s.getSettings))
+	m.HandleFunc("PATCH /api/settings", s.h(s.patchSettings))
+	m.HandleFunc("POST /api/settings/works-dir/inspect", s.h(s.inspectWorksDir))
+	m.HandleFunc("POST /api/settings/works-dir/switch", s.h(s.switchWorksDir))
+	m.HandleFunc("GET /api/harnesses", s.h(s.harnessesList))
+	m.HandleFunc("POST /api/harnesses/rescan", s.h(s.harnessesRescan))
+	m.HandleFunc("POST /api/harnesses/session/reset", s.h(s.harnessResetSession))
+	m.HandleFunc("GET /api/harnesses/{id}/models", s.h(s.harnessModels))
+	m.HandleFunc("PUT /api/harnesses/{id}", s.h(s.harnessPut))
+	m.HandleFunc("DELETE /api/harnesses/{id}", s.h(s.harnessDelete))
+	m.HandleFunc("POST /api/harnesses/{id}/test", s.h(s.harnessTest))
+	m.HandleFunc("POST /api/providers", s.h(s.providerPut))
+	m.HandleFunc("DELETE /api/providers/{id}", s.h(s.providerDelete))
+	m.HandleFunc("POST /api/providers/{id}/models", s.h(s.providerModels))
+	m.HandleFunc("POST /api/providers/{id}/test", s.h(s.providerTest))
+	m.HandleFunc("GET /api/plugins", s.h(s.pluginList))
+	m.HandleFunc("GET /api/plugins/updates", s.h(s.pluginUpdatesSummary))
+	m.HandleFunc("POST /api/plugins/check", s.h(s.pluginCheckUpdates))
+	m.HandleFunc("POST /api/plugins/update", s.h(s.pluginUpdateAll))
+	m.HandleFunc("POST /api/plugins/{id}/update", s.h(s.pluginUpdateOne))
+	m.HandleFunc("GET /api/plugins/dsh/discover", s.h(s.pluginDSHDiscover))
+	m.HandleFunc("GET /api/plugins/dsh/status", s.h(s.pluginDSHStatus))
+	m.HandleFunc("GET /api/plugins/market", s.h(s.pluginMarketList))
+	m.HandleFunc("POST /api/plugins/market/sources", s.h(s.pluginMarketAddSource))
+	m.HandleFunc("DELETE /api/plugins/market/sources/{id}", s.h(s.pluginMarketRemoveSource))
+	m.HandleFunc("POST /api/plugins/market/install", s.h(s.pluginMarketInstall))
+	m.HandleFunc("GET /api/plugins/market/installs", s.h(s.pluginMarketInstalls))
+	m.HandleFunc("POST /api/plugins/market/install/cancel", s.h(s.pluginMarketInstallCancel))
+	m.HandleFunc("PATCH /api/plugins/{id}", s.h(s.pluginPatch))
+	m.HandleFunc("POST /api/plugins/install", s.h(s.pluginInstall))
+	m.HandleFunc("DELETE /api/plugins/{id}", s.h(s.pluginRemove))
+	m.HandleFunc("POST /api/plugins/{id}/call", s.h(s.pluginCall))
+	m.HandleFunc("POST /api/extensions/submissions/inspect", s.h(s.extensionSubmissionInspect))
+	m.HandleFunc("POST /api/extensions/submissions", s.h(s.extensionSubmissionCreate))
+	m.HandleFunc("GET /api/extensions/submissions/mine", s.h(s.extensionSubmissionMine))
+	m.HandleFunc("GET /api/update", s.h(s.updateStatus))
+	m.HandleFunc("POST /api/update/check", s.h(s.updateCheck))
+	m.HandleFunc("POST /api/update/download", s.h(s.updateDownload))
+	m.HandleFunc("POST /api/update/apply", s.h(s.updateApply))
+	m.HandleFunc("POST /api/update/resources", s.h(s.updateResources))
+	m.HandleFunc("GET /api/telemetry/inspect", s.h(s.telemetryInspect))
+	m.HandleFunc("POST /api/telemetry/event", s.h(s.telemetryEvent))
+	m.HandleFunc("POST /api/app/quit", s.h(s.appQuit))
+	m.HandleFunc("POST /api/quick/hide", s.h(func(w http.ResponseWriter, r *http.Request) (any, error) { s.Host.HideQuick(); return okv, nil }))
+	m.HandleFunc("POST /api/window/main", s.h(func(w http.ResponseWriter, r *http.Request) (any, error) { s.Host.ShowMain(); return okv, nil }))
+
+	// UI
+	m.HandleFunc("/", s.ui)
+}
+
+func (s *Server) ui(w http.ResponseWriter, r *http.Request) {
+	if s.Web == nil {
+		http.NotFound(w, r)
+		return
+	}
+	p := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+	if p == "" || p == "." {
+		p = "index.html"
+	}
+	if _, err := fs.Stat(s.Web, p); err != nil {
+		p = "index.html"
+	}
+	if p == "index.html" || p == "quick.html" || p == "dsh-host.html" {
+		// The page needs the API token; a cookie scoped to this origin carries it.
+		http.SetCookie(w, &http.Cookie{Name: "hw", Value: s.Token, Path: "/", HttpOnly: false, SameSite: http.SameSiteStrictMode})
+		w.Header().Set("Cache-Control", "no-store")
+	} else if strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".css") || strings.HasSuffix(p, ".html") {
+		// Embedded UI assets have zero ModTime in embed.FS; prevent WebView2
+		// persistent disk cache from serving stale JS/CSS across upgrades (#255).
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	http.ServeFileFS(w, r, s.Web, p)
+}
+
+func (s *Server) boot(w http.ResponseWriter, r *http.Request) (any, error) {
+	p := s.Pack()
+	st := settings.Get()
+	loggedIn := s.Site != nil && s.Site.LoggedIn()
+	siteBase := strings.TrimRight(st.SiteBase, "/")
+	if s.Site != nil && s.Site.Base() != "" {
+		siteBase = strings.TrimRight(s.Site.Base(), "/")
+	}
+	hasImgProv := false
+	hasTxtProv := false
+	for _, prov := range st.Providers {
+		if !prov.Enabled {
+			continue
+		}
+		if len(prov.ImageModels()) > 0 {
+			hasImgProv = true
+		}
+		if len(prov.TextModels()) > 0 {
+			hasTxtProv = true
+		}
+	}
+	hasReadyHarness := false
+	for _, hs := range harnesses.Discover(st.Harnesses) {
+		if hs.Available {
+			hasReadyHarness = true
+			break
+		}
+	}
+	out := map[string]any{
+		"version":                  s.Version,
+		"token":                    s.Token,
+		"stats":                    s.DB.Stats(),
+		"dataDir":                  dataRoot(),
+		"loggedIn":                 loggedIn,
+		"siteBase":                 siteBase,
+		"authOnboarded":            st.AuthOnboarded,
+		"hasImageProvider":         hasImgProv,
+		"hasTextProviderOrHarness": hasTxtProv || hasReadyHarness,
+		"defaultModel":             st.DefaultModel,
+		"defaultTextModel":         st.DefaultTextModel,
+		"defaultVisionModel":       st.DefaultVisionModel,
+		"sceneModels":              st.SceneModels,
+	}
+	if p != nil {
+		out["pack"] = map[string]any{"version": p.Version, "styles": len(p.Styles), "layouts": len(p.Layouts), "colors": len(p.Colors), "tones": len(p.Tones)}
+	}
+	out["plugins"] = s.Plugins.States()
+	return out, nil
+}
+
+// customResources returns the user's own styles and layouts as resources.
+func (s *Server) customResources() ([]resources.Style, []resources.Layout) {
+	var styles []resources.Style
+	var layouts []resources.Layout
+	if s.DB == nil {
+		return nil, nil
+	}
+	if docs, err := s.DB.ListDocs("style", false); err == nil {
+		for _, d := range docs {
+			var st resources.Style
+			if json.Unmarshal(d.Data, &st) == nil && st.Number != "" {
+				st.Source = "mine"
+				styles = append(styles, st)
+			}
+		}
+	}
+	if docs, err := s.DB.ListDocs("layout", false); err == nil {
+		for _, d := range docs {
+			var l resources.Layout
+			if json.Unmarshal(d.Data, &l) == nil && l.ID != "" {
+				l.Source = "mine"
+				layouts = append(layouts, l)
+			}
+		}
+	}
+	return styles, layouts
+}
+
+var _ = store.Now

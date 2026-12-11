@@ -1,0 +1,1491 @@
+import { api, bindIntentPrefetch, clear, closeModal, configureAuthGateHooks, connectEvents, el, getCachedApi, getToken, installDialogLightDismiss, invalidateApiCache, isAuthCanceledError, isLoggedIn, money, onEvent, openAuthPromptModal, openURL, prefetchApi, remoteThumb, reportClientError, setColorScheme, setToken, showModal, toast } from "./api.js";
+import { economySyncHint, formatEconomyPillText, formatYuanMicros, parseEconomy } from "./economy.js";
+import { openAutoPublishOnboardingDialog, startAutoShareTopbarSync } from "./autoshare.js";
+import { initPalette } from "./palette.js";
+import { fallbackPluginIcon } from "./plugin-icons.js";
+import { mountPluginFrame } from "./plugins-host.js";
+import { openPrivacyConsentDialog } from "./consent.js";
+
+function lazyView(loader, exportName) {
+  let cachedFn = null;
+  let loadPromise = null;
+  const ensure = () => {
+    if (cachedFn) return Promise.resolve(cachedFn);
+    if (!loadPromise) {
+      loadPromise = loader()
+        .then((mod) => {
+          const fn = mod?.[exportName];
+          if (typeof fn !== "function") {
+            throw new Error(`视图模块 ${exportName} 未就绪`);
+          }
+          cachedFn = fn;
+          return fn;
+        })
+        .catch((err) => {
+          loadPromise = null;
+          throw err;
+        });
+    }
+    return loadPromise;
+  };
+  const runner = async (pane, ctx, params) => {
+    const fn = await ensure();
+    return fn(pane, ctx, params);
+  };
+  runner.preload = () => ensure().catch(() => null);
+  return runner;
+}
+
+const VIEWS = {
+  home: lazyView(() => import("./views/home.js"), "renderHome"),
+  atlas: lazyView(() => import("./views/atlas.js"), "renderAtlas"),
+  create: lazyView(() => import("./views/studio.js"), "renderStudio"),
+  article: lazyView(() => import("./views/article.js"), "renderArticle"),
+  canvas: lazyView(() => import("./views/canvas.js"), "renderCanvas"),
+  works: lazyView(() => import("./views/works.js"), "renderWorks"),
+  inspirations: lazyView(() => import("./views/inspirations.js"), "renderInspirations"),
+  plugins: lazyView(() => import("./views/plugins.js"), "renderPlugins"),
+  settings: lazyView(() => import("./views/settings.js"), "renderSettings"),
+};
+
+// Predictive view prefetching (#469): preloads JS module + exact primary GETs.
+const NAV_TRANSITIONS_KEY = "handraw_nav_transitions_v1";
+const DEFAULT_NEXT_VIEWS = {
+  home: ["create", "atlas"],
+  create: ["works", "atlas"],
+  atlas: ["create", "works"],
+  works: ["create", "inspirations"],
+  inspirations: ["create", "works"],
+  canvas: ["works", "create"],
+  article: ["works", "create"],
+  plugins: ["atlas", "settings"],
+  settings: ["home", "create"],
+};
+const prefetchedViewAt = new Map();
+const VIEW_PREFETCH_COOLDOWN_MS = 12000;
+let idlePredictTimer = null;
+let idlePredictHandle = null;
+
+function readNavTransitions() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(NAV_TRANSITIONS_KEY) || "null");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  } catch {}
+  return {};
+}
+
+function recordNavTransition(fromView, toView) {
+  if (!fromView || !toView || fromView === toView) return;
+  if (!VIEWS[fromView] || !VIEWS[toView]) return;
+  try {
+    const map = readNavTransitions();
+    const row = (map[fromView] && typeof map[fromView] === "object") ? { ...map[fromView] } : {};
+    row[toView] = (Number(row[toView]) || 0) + 1;
+    const total = Object.values(row).reduce((sum, n) => sum + (Number(n) || 0), 0);
+    if (total > 200) {
+      for (const k of Object.keys(row)) {
+        row[k] = Math.max(1, Math.floor((Number(row[k]) || 0) / 2));
+      }
+    }
+    map[fromView] = row;
+    localStorage.setItem(NAV_TRANSITIONS_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function predictNextViews(fromView, maxCount = 2) {
+  const out = [];
+  const pushUnique = (v) => {
+    if (!v || v === fromView || !VIEWS[v] || out.includes(v)) return;
+    out.push(v);
+  };
+  const map = readNavTransitions();
+  const row = map[fromView];
+  if (row && typeof row === "object") {
+    Object.entries(row)
+      .sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0))
+      .forEach(([v]) => {
+        if (out.length < maxCount) pushUnique(v);
+      });
+  }
+  const fallbacks = DEFAULT_NEXT_VIEWS[fromView] || ["create", "atlas"];
+  for (const v of fallbacks) {
+    if (out.length >= maxCount) break;
+    pushUnique(v);
+  }
+  return out;
+}
+
+function getViewPrefetchURLs(viewId) {
+  const mirror = getCachedApi("/api/settings")?.settings?.preferredMarketMirror === "github" ? "github" : "gitee";
+  const specs = {
+    home: {
+      public: ["/api/works?limit=6&hasImages=1", "/api/settings", "/api/site/discover?swr=1", "/api/site/windvane?swr=1"],
+    },
+    create: {
+      public: ["/api/models", "/api/resources/summary", "/api/resources/styles", "/api/resources/layouts", "/api/resources/colors", "/api/resources/tones", "/api/mine/recipes", "/api/settings"],
+    },
+    canvas: {
+      public: ["/api/docs/canvas", "/api/docs/template", "/api/models", "/api/mine/recipes", "/api/resources/styles", "/api/resources/layouts", "/api/resources/colors", "/api/resources/tones", "/api/works?mode=canvas&limit=12"],
+    },
+    article: {
+      public: ["/api/docs/article", "/api/models", "/api/skills", "/api/resources/styles", "/api/resources/layouts", "/api/resources/colors", "/api/resources/tones"],
+    },
+    atlas: {
+      public: ["/api/resources/summary", "/api/galleries", "/api/resources/styles?q=&group=", "/api/mine/styles"],
+    },
+    works: {
+      public: ["/api/works?q=&mode=&starred=&published=&hasImages=1&limit=60"],
+      auth: ["/api/site/history", "/api/site/collections?bucket=all&limit=36&offset=0"],
+    },
+    inspirations: {
+      public: ["/api/inspirations", "/api/site/inspirations?sort=latest&limit=24&offset=0"],
+      auth: ["/api/site/creator-earnings"],
+    },
+    plugins: {
+      public: ["/api/plugins", "/api/skills", "/api/settings", `/api/plugins/market?mirror=${mirror}`],
+    },
+    settings: {
+      public: ["/api/settings", "/api/models", "/api/harnesses", "/api/skills"],
+      auth: ["/api/account/balance"],
+    },
+  };
+  const spec = specs[viewId];
+  if (!spec) return [];
+  const urls = [...(spec.public || [])];
+  if (isLoggedIn() && spec.auth?.length) {
+    urls.push(...spec.auth);
+  }
+  return urls;
+}
+
+function prefetchView(viewId, { force = false } = {}) {
+  const id = String(viewId || "");
+  const viewFn = VIEWS[id];
+  if (!viewFn) return;
+  if (typeof viewFn.preload === "function") {
+    void viewFn.preload();
+  }
+  const now = Date.now();
+  if (!force && now - (prefetchedViewAt.get(id) || 0) < VIEW_PREFETCH_COOLDOWN_MS) {
+    return;
+  }
+  prefetchedViewAt.set(id, now);
+  for (const url of getViewPrefetchURLs(id)) {
+    void prefetchApi(url);
+  }
+}
+
+function schedulePredictedNextPrefetch(settledView) {
+  clearTimeout(idlePredictTimer);
+  idlePredictTimer = null;
+  if (idlePredictHandle !== null && typeof cancelIdleCallback === "function") {
+    try { cancelIdleCallback(idlePredictHandle); } catch {}
+    idlePredictHandle = null;
+  }
+  if (!VIEWS[settledView]) return;
+  idlePredictTimer = setTimeout(() => {
+    idlePredictTimer = null;
+    const run = () => {
+      idlePredictHandle = null;
+      if (document.visibilityState === "hidden") return;
+      const targets = predictNextViews(settledView, 2);
+      for (const nextId of targets) {
+        prefetchView(nextId);
+      }
+    };
+    if (typeof requestIdleCallback === "function") {
+      idlePredictHandle = requestIdleCallback(run, { timeout: 2500 });
+    } else {
+      run();
+    }
+  }, 1200);
+}
+
+const CORE_NAV = [
+  { id: "home", ico: "🏠", label: "首页", group: "create" },
+  { id: "create", ico: "✨", label: "生图", group: "create" },
+  { id: "canvas", ico: "🧩", label: "画布", plugin: "canvas", group: "create" },
+  { id: "article", ico: "📰", label: "文章", plugin: "article", group: "create" },
+  { id: "atlas", ico: "🎨", label: "画廊", group: "assets" },
+  { id: "works", ico: "/img/works-icon.png", label: "作品", group: "assets" },
+  { id: "inspirations", ico: "💡", label: "灵感库", group: "assets" },
+  { id: "plugins", ico: "🔌", label: "插件", group: "ext" },
+];
+
+const NAV_GROUPS = [
+  { id: "create", label: "创作" },
+  { id: "assets", label: "资产" },
+  { id: "ext", label: "扩展" },
+];
+
+let currentView = "home";
+let currentParams = {};
+let lastFocusRefresh = 0;
+
+function installGlobalErrorHandlers() {
+  if (window.__handrawErrHooked) return;
+  window.__handrawErrHooked = true;
+  const shortLoc = (src, line, col) => {
+    const s = String(src || "").replace(/^https?:\/\/[^/]+/, "").split("?")[0];
+    return line ? `${s}:${line}${col ? ":" + col : ""}` : s;
+  };
+  window.addEventListener("error", (ev) => {
+    if (!ev || ev.target !== window) return;
+    reportClientError({
+      category: "js_error",
+      severity: "error",
+      route: `#${currentView || "home"}`,
+      location: shortLoc(ev.filename, ev.lineno, ev.colno),
+      message: ev.message || ev.error?.message || "Uncaught error",
+      stack: ev.error?.stack || "",
+    });
+  });
+  // Capture-phase resource error listener for broken <img>/<video>/<script>/<link>.
+  // Resource error events do not bubble, so capture=true is required; only safe
+  // route prefixes and host-only domains are ever reported (zero local paths/queries) (#194).
+  window.addEventListener("error", (ev) => {
+    const tgt = ev?.target;
+    if (!tgt || tgt === window || !(tgt instanceof Element)) return;
+    const tag = (tgt.tagName || "").toUpperCase();
+    if (tag !== "IMG" && tag !== "VIDEO" && tag !== "SCRIPT" && tag !== "LINK") return;
+    if (navigator.onLine === false) return;
+    // Ignore media elements already detached by rapid view switching (#202)
+    // or local user files that handle missing-file fallback gracefully (#262).
+    if (tag === "IMG" && (!tgt.isConnected || tgt.dataset.localFallback === "1")) return;
+    const rawSrc = String(tgt.currentSrc || tgt.getAttribute("src") || tgt.getAttribute("href") || "").trim();
+    if (!rawSrc || rawSrc.startsWith("data:") || rawSrc.startsWith("blob:") || rawSrc.endsWith("/img/logo.svg")) return;
+
+    let route = "external_media";
+    let domain = "";
+    try {
+      const u = new URL(rawSrc, location.origin);
+      if (u.origin === location.origin) {
+        if (u.pathname === "/files/remote") {
+          route = "/files/remote";
+          const inner = (u.searchParams.get("url") || "").trim();
+          if (inner.startsWith("/")) {
+            domain = "handraw-style.com";
+          } else {
+            try { domain = new URL(inner, location.origin).hostname.toLowerCase(); } catch { domain = "remote"; }
+          }
+        } else if (u.pathname.startsWith("/files/pack/")) {
+          // Pack paths are public official catalog paths (no PII); preserve the
+          // relative asset path so broken pack thumbnails can be pinpointed (#202).
+          route = u.pathname.slice(0, 96);
+          domain = "pack";
+        } else if (u.pathname === "/files/local") {
+          route = "/files/local";
+          domain = "local";
+        } else if (u.pathname.startsWith("/api/galleries/")) {
+          route = "/api/galleries/image";
+          domain = "gallery";
+        } else {
+          route = u.pathname.split("/").slice(0, 3).join("/") || "/";
+          domain = "localhost";
+        }
+      } else {
+        route = tag === "SCRIPT" || tag === "LINK" ? "external_asset" : "external_media";
+        domain = (u.hostname || "").toLowerCase();
+      }
+    } catch {
+      return;
+    }
+
+    const isAsset = tag === "SCRIPT" || tag === "LINK";
+    reportClientError({
+      category: isAsset ? "asset_load_fail" : "media_broken",
+      severity: isAsset ? "error" : "warn",
+      route,
+      location: `#${currentView || "home"}`,
+      domain,
+      message: `${tag.toLowerCase()} load failed (${route}${domain ? " · " + domain : ""})`,
+    });
+  }, true);
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev?.reason;
+    if (isAuthCanceledError(reason)) {
+      ev.preventDefault?.();
+      return;
+    }
+    const msg = typeof reason === "string"
+      ? reason
+      : (reason?.message || String(reason || "Unhandled promise rejection"));
+    reportClientError({
+      category: "unhandled_rejection",
+      severity: "error",
+      route: `#${currentView || "home"}`,
+      message: msg,
+      stack: reason?.stack || "",
+    });
+  });
+}
+
+function installPopoverFallback() {
+  if (typeof HTMLElement !== "undefined" && "popover" in HTMLElement.prototype) return;
+  document.documentElement.classList.add("no-popover");
+  const allPopovers = () => Array.from(document.querySelectorAll("[popover]"));
+  const closeAll = (except = null) => {
+    for (const p of allPopovers()) {
+      if (p !== except) p.classList.remove("is-popover-open");
+    }
+  };
+  const wirePopover = (p) => {
+    if (!p || p._popoverFallbacked) return;
+    p._popoverFallbacked = true;
+    p.showPopover = () => {
+      closeAll(p);
+      p.classList.add("is-popover-open");
+    };
+    p.hidePopover = () => {
+      p.classList.remove("is-popover-open");
+    };
+    p.togglePopover = (force) => {
+      const next = typeof force === "boolean" ? force : !p.classList.contains("is-popover-open");
+      if (next) p.showPopover();
+      else p.hidePopover();
+      return next;
+    };
+  };
+  for (const p of allPopovers()) wirePopover(p);
+  document.addEventListener("click", (ev) => {
+    const trigger = ev.target?.closest?.("[popovertarget]");
+    if (trigger) {
+      const targetId = trigger.getAttribute("popovertarget");
+      const target = targetId ? document.getElementById(targetId) : null;
+      if (target) {
+        wirePopover(target);
+        ev.preventDefault();
+        ev.stopPropagation();
+        target.togglePopover();
+        return;
+      }
+    }
+    const insidePopover = ev.target?.closest?.("[popover].is-popover-open");
+    if (!insidePopover) closeAll();
+  });
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeAll();
+  });
+}
+
+async function start() {
+  installGlobalErrorHandlers();
+  installDialogLightDismiss();
+  installPopoverFallback();
+
+  const boot = await api("GET", "/api/boot").catch(() => ({}));
+  if (boot.token) setToken(boot.token);
+
+  const settRes = await api("GET", "/api/settings").catch(() => ({ settings: {} }));
+  setColorScheme(settRes.settings?.theme || "light");
+
+  const main = document.getElementById("main");
+  const sidebar = document.getElementById("sidebar");
+  const sidebarResizer = document.getElementById("sidebar-resizer");
+  const navList = document.getElementById("nav-list");
+  const settingsNavBtn = document.querySelector('.sidebar-foot .nav-item[data-view="settings"]');
+
+  const MIN_SIDEBAR_W = 156;
+  const MAX_SIDEBAR_W = 340;
+  const COLLAPSE_THRESHOLD = 104;
+
+  const applySavedSidebarWidth = () => {
+    try {
+      const saved = Number(localStorage.getItem("nav-width") || 0);
+      if (Number.isFinite(saved) && saved >= MIN_SIDEBAR_W && saved <= MAX_SIDEBAR_W) {
+        sidebar.style.setProperty("--sidebar-width", `${Math.round(saved)}px`);
+      } else {
+        sidebar.style.removeProperty("--sidebar-width");
+      }
+    } catch {}
+  };
+
+  try {
+    const savedNav = localStorage.getItem("nav-expanded");
+    if (savedNav === "1" || (savedNav === null && window.innerWidth >= 1080)) {
+      sidebar.classList.add("expanded");
+      applySavedSidebarWidth();
+    }
+  } catch {}
+
+  document.getElementById("btn-nav-toggle")?.addEventListener("click", () => {
+    const expanded = sidebar.classList.toggle("expanded");
+    if (expanded) applySavedSidebarWidth();
+    try { localStorage.setItem("nav-expanded", expanded ? "1" : "0"); } catch {}
+  });
+
+  const qcPop = document.getElementById("quick-create-popover");
+  if (qcPop) {
+    qcPop.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-quick-create]");
+      if (!btn) return;
+      const action = btn.dataset.quickCreate;
+      if (typeof qcPop.hidePopover === "function") {
+        try { qcPop.hidePopover(); } catch {}
+      }
+      if (action === "style") {
+        void import("./views/resource-editor.js").then(({ openStyleEditorModal }) => {
+          openStyleEditorModal({}, () => {
+            if (currentView === "atlas") go("atlas", { tab: "styles", group: "__mine" });
+            else if (currentView === "home") go("home");
+          });
+        }).catch((e) => toast(e?.message || "打开画风编辑器失败"));
+      } else if (action === "layout") {
+        void import("./views/resource-editor.js").then(({ openLayoutEditorModal }) => {
+          openLayoutEditorModal({}, () => {
+            if (currentView === "atlas") go("atlas", { tab: "layouts", group: "mine" });
+            else if (currentView === "home") go("home");
+          });
+        }).catch((e) => toast(e?.message || "打开图型编辑器失败"));
+      } else if (action === "create") {
+        go("create");
+      }
+    });
+  }
+
+  if (sidebarResizer) {
+    sidebarResizer.addEventListener("dblclick", () => {
+      sidebar.classList.add("expanded");
+      sidebar.style.removeProperty("--sidebar-width");
+      try {
+        localStorage.removeItem("nav-width");
+        localStorage.setItem("nav-expanded", "1");
+      } catch {}
+    });
+    sidebarResizer.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      sidebarResizer.setPointerCapture(ev.pointerId);
+      document.body.classList.add("is-resizing-sidebar");
+      const startLeft = sidebar.getBoundingClientRect().left;
+      const onMove = (e) => {
+        const w = Math.round(e.clientX - startLeft);
+        if (w < COLLAPSE_THRESHOLD) {
+          sidebar.classList.remove("expanded");
+          try { localStorage.setItem("nav-expanded", "0"); } catch {}
+          return;
+        }
+        const clamped = Math.max(MIN_SIDEBAR_W, Math.min(MAX_SIDEBAR_W, w));
+        sidebar.classList.add("expanded");
+        sidebar.style.setProperty("--sidebar-width", `${clamped}px`);
+        try {
+          localStorage.setItem("nav-expanded", "1");
+          localStorage.setItem("nav-width", String(clamped));
+        } catch {}
+      };
+      const onUp = (e) => {
+        document.body.classList.remove("is-resizing-sidebar");
+        try { sidebarResizer.releasePointerCapture(e.pointerId); } catch {}
+        sidebarResizer.removeEventListener("pointermove", onMove);
+        sidebarResizer.removeEventListener("pointerup", onUp);
+        sidebarResizer.removeEventListener("pointercancel", onUp);
+      };
+      sidebarResizer.addEventListener("pointermove", onMove);
+      sidebarResizer.addEventListener("pointerup", onUp);
+      sidebarResizer.addEventListener("pointercancel", onUp);
+    });
+  }
+
+  const ctx = {
+    boot,
+    get token() { return getToken(); },
+    go,
+    prefetchView,
+    refreshNav,
+    refreshTopbar,
+    setViewLifecycle(node, { beforeLeave, onUnmount } = {}) {
+      const pane = node?.closest?.(".view-pane") || main.querySelector(".view-pane:not(.is-staging)");
+      if (!pane) return;
+      if (typeof beforeLeave === "function") pane._beforeLeave = beforeLeave;
+      if (typeof onUnmount === "function") pane._onUnmount = onUnmount;
+    },
+  };
+  let updatingNow = false;
+  let latestUpdateStatus = {};
+
+  async function refreshNav() {
+    const plugRes = await api("GET", "/api/plugins").catch(() => ({ builtin: [], community: [] }));
+    const enabledBuiltins = new Set((plugRes.builtin || []).filter((b) => b.enabled).map((b) => b.id));
+    const pluginUpdateCount = Number(plugRes.updates?.outdatedCount || 0);
+    clear(navList);
+
+    const makeBtn = (id, ico, label, dotCount = 0) => {
+      const isImg = typeof ico === "string" && (ico.startsWith("/") || ico.startsWith("http") || ico.startsWith("data:"));
+      const icoNode = isImg
+        ? el("span", { class: "nav-ico" }, el("img", { src: ico, alt: "", class: "nav-ico-img" }))
+        : el("span", { class: "nav-ico" }, ico);
+      const btn = el("button", {
+        type: "button",
+        class: "nav-item" + (currentView === id ? " active" : ""),
+        dataset: { view: id },
+        title: dotCount > 0 ? `${label}（${dotCount} 个插件可更新）` : label,
+        onClick: () => go(id),
+      },
+        icoNode,
+        el("span", { class: "nav-label" }, label),
+        dotCount > 0 ? el("span", { class: "nav-update-dot", "aria-label": `${dotCount} 个插件可更新` }) : null
+      );
+      if (VIEWS[id]) {
+        bindIntentPrefetch(btn, () => prefetchView(id));
+      }
+      return btn;
+    };
+
+    for (const grp of NAV_GROUPS) {
+      const grpItems = CORE_NAV.filter((it) => it.group === grp.id && (!it.plugin || enabledBuiltins.has(it.plugin)));
+      if (!grpItems.length) continue;
+      navList.appendChild(el("div", { class: "nav-group-head", dataset: { group: grp.id } },
+        el("span", { class: "nav-group-label" }, grp.label)
+      ));
+      for (const item of grpItems) {
+        navList.appendChild(makeBtn(item.id, item.ico, item.label, item.id === "plugins" ? pluginUpdateCount : 0));
+      }
+    }
+
+    const communityButtons = [];
+    for (const c of plugRes.community || []) {
+      if (!c.enabled) continue;
+      const plugIco = c.page?.icon || fallbackPluginIcon(c);
+      if (c.kind === "dsh" && c.dsh?.clientEntry && c.dsh?.compat !== "unsupported") {
+        communityButtons.push(makeBtn(`dsh:${c.id}`, plugIco, c.name || c.id));
+        continue;
+      }
+      if (c.page && c.page.file) {
+        communityButtons.push(makeBtn(`plugin:${c.id}:page`, plugIco, c.page.title || c.name));
+      }
+      (c.panels || []).forEach((p, idx) => {
+        if (!p.slot || p.slot === "nav" || p.slot === "page") {
+          communityButtons.push(makeBtn(`plugin:${c.id}:${idx}`, plugIco, p.title || c.name));
+        }
+      });
+    }
+
+    if (communityButtons.length) {
+      const isExtActive = currentView.startsWith("dsh:") || currentView.startsWith("plugin:");
+      let extOpen = isExtActive;
+      if (!extOpen) {
+        try { extOpen = localStorage.getItem("nav-ext-open") === "1"; } catch {}
+      }
+      const extChildren = el("div", { class: "nav-ext-children", hidden: !extOpen }, ...communityButtons);
+      const foldBtn = el("button", {
+        type: "button",
+        class: "nav-ext-fold-btn" + (extOpen ? " is-open" : ""),
+        title: extOpen ? "收起已装扩展入口" : `展开 ${communityButtons.length} 个已装扩展`,
+        onClick: () => {
+          extOpen = !extOpen;
+          extChildren.hidden = !extOpen;
+          foldBtn.classList.toggle("is-open", extOpen);
+          foldCaret.textContent = extOpen ? "▾" : "▸";
+          try { localStorage.setItem("nav-ext-open", extOpen ? "1" : "0"); } catch {}
+        },
+      });
+      const foldCaret = el("span", { class: "nav-ext-caret", "aria-hidden": "true" }, extOpen ? "▾" : "▸");
+      foldBtn.append(
+        foldCaret,
+        el("span", { class: "nav-ext-fold-label" }, `已装扩展 (${communityButtons.length})`)
+      );
+      navList.appendChild(foldBtn);
+      navList.appendChild(extChildren);
+    }
+    updateActiveNav();
+  }
+
+  function updateActiveNav() {
+    document.querySelectorAll(".sidebar .nav-item[data-view]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === currentView);
+    });
+  }
+
+  const PADDED_VIEWS = new Set(["home", "atlas", "works", "inspirations", "plugins", "settings"]);
+  const ASSET_STICKY_VIEWS = new Set(["atlas", "works", "inspirations"]);
+  let navSeq = 0;
+  let navLoadingTimer = null;
+  let stickyResizeObs = null;
+  let stickyMutObs = null;
+  let observedStickyHead = null;
+
+  const syncStickyAssetHeader = () => {
+    const pane = main.querySelector(".view-pane:not(.is-staging)");
+    const view = pane?.dataset?.view || "";
+    if (!pane || !ASSET_STICKY_VIEWS.has(view)) return;
+    const head = Array.from(pane.children).find((elNode) => elNode.classList?.contains("page-head")) || null;
+    if (!head) return;
+    if (observedStickyHead !== head && typeof ResizeObserver === "function") {
+      stickyResizeObs?.disconnect();
+      stickyResizeObs = new ResizeObserver(() => {
+        const h = Math.round(head.getBoundingClientRect().height || head.offsetHeight || 56);
+        if (h > 0) main.style.setProperty("--asset-sticky-head-h", `${h}px`);
+      });
+      stickyResizeObs.observe(head);
+      observedStickyHead = head;
+    }
+    const h = Math.round(head.getBoundingClientRect().height || head.offsetHeight || 56);
+    if (h > 0) main.style.setProperty("--asset-sticky-head-h", `${h}px`);
+    head.classList.toggle("is-stuck", main.scrollTop > 4);
+  };
+
+  main.addEventListener("scroll", syncStickyAssetHeader, { passive: true });
+
+  async function go(view, params = {}) {
+    const myNavSeq = ++navSeq;
+    main._navSeq = myNavSeq;
+    if (view === "series") {
+      view = "create";
+    }
+    if (view === "recipes") {
+      view = "create";
+      params = { ...(params || {}), openRecipes: true };
+    }
+    if (view === "settings" && params?.anchor === "settings-plugins") {
+      view = "plugins";
+      params = {};
+    }
+    const prevView = currentView;
+    currentView = view && view !== "community" ? view : "home";
+    currentParams = params || {};
+    if (window.__handrawBooted && prevView && prevView !== currentView) {
+      recordNavTransition(prevView, currentView);
+    }
+    if (location.hash !== "#" + currentView) {
+      history.replaceState(null, "", "#" + currentView);
+    }
+    window.__handrawGo = go;
+    updateActiveNav();
+    const viewKind = currentView.startsWith("dsh:") ? "dsh" : (currentView.startsWith("plugin:") ? "plugin" : currentView);
+    if (window.__handrawLastTrackedView !== viewKind) {
+      window.__handrawLastTrackedView = viewKind;
+      api("POST", "/api/telemetry/event", { event: "client_tab_view", props: { tab: viewKind } }).catch(() => {});
+    }
+
+    // Flush any active view's pending auto-save before switching away (#291).
+    const outgoingPane = main.querySelector(".view-pane:not(.is-staging)");
+    if (outgoingPane && typeof outgoingPane._beforeLeave === "function") {
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => outgoingPane._beforeLeave()).catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      } catch {}
+      if (navSeq !== myNavSeq) return;
+    }
+
+    // #257: double-buffered connected staging pane keeps the previous view visible
+    // while the next view finishes its initial data fetch, eliminating blank flashes.
+    const hasExisting = main.children.length > 0;
+    const isPadded = PADDED_VIEWS.has(viewKind);
+    const nextPane = el("div", {
+      class: "view-pane" + (isPadded ? " is-padded" : "") + (hasExisting ? " is-staging" : ""),
+      dataset: { view: viewKind },
+    });
+    main.appendChild(nextPane);
+
+    clearTimeout(navLoadingTimer);
+    if (hasExisting) {
+      navLoadingTimer = setTimeout(() => {
+        if (navSeq === myNavSeq) main.classList.add("is-nav-loading");
+      }, 120);
+    }
+
+    const commitPane = () => {
+      if (navSeq !== myNavSeq) {
+        nextPane.remove();
+        return false;
+      }
+      clearTimeout(navLoadingTimer);
+      main.classList.remove("is-nav-loading");
+      main.dataset.view = viewKind;
+      main.classList.remove("is-padded-view");
+      for (const child of Array.from(main.children)) {
+        if (child !== nextPane) {
+          if (typeof child._onUnmount === "function") {
+            try { child._onUnmount(); } catch {}
+          }
+          child.remove();
+        }
+      }
+      nextPane.classList.remove("is-staging");
+      main.scrollTop = 0;
+      stickyMutObs?.disconnect();
+      stickyResizeObs?.disconnect();
+      observedStickyHead = null;
+      if (ASSET_STICKY_VIEWS.has(viewKind)) {
+        if (typeof MutationObserver === "function") {
+          stickyMutObs = new MutationObserver(() => syncStickyAssetHeader());
+          stickyMutObs.observe(nextPane, { childList: true });
+        }
+        requestAnimationFrame(syncStickyAssetHeader);
+      } else {
+        main.style.removeProperty("--asset-sticky-head-h");
+      }
+      schedulePredictedNextPrefetch(viewKind);
+      return true;
+    };
+
+    if (currentView.startsWith("dsh:")) {
+      const pid = currentView.slice(4);
+      const plugRes = await api("GET", "/api/plugins").catch(() => ({ community: [] }));
+      if (navSeq !== myNavSeq) { nextPane.remove(); return; }
+      const rawComm = (plugRes.community || []).find((x) => x.id === pid && x.kind === "dsh");
+      if (rawComm && rawComm.dsh?.compat === "unsupported") {
+        const why = (rawComm.dsh.compatReasons || []).join("；");
+        nextPane.appendChild(el("div", { class: "card col", style: { margin: "14px", gap: "8px" } },
+          el("strong", null, `「${rawComm.name || rawComm.id}」需要完整 DSH 运行时`),
+          el("p", { class: "muted", style: { margin: 0 } }, why || "该插件依赖完整 DeepSeek Harness 会话/工作区引擎，手绘风内置兼容层无法启动其后端服务。")
+        ));
+        commitPane();
+        return;
+      }
+      const comm = rawComm && rawComm.enabled ? rawComm : null;
+      if (!comm) {
+        nextPane.appendChild(el("div", { class: "card muted", style: { margin: "14px" } }, "该 DSH 插件未启用或不存在。请先在侧栏「插件」中启用。"));
+        commitPane();
+        return;
+      }
+      const titleEl = el("h1", { class: "page-title" }, comm.name || comm.id);
+      const onMeta = (ev) => {
+        if (ev.origin !== location.origin || ev.data?.kind !== "dsh-panel-meta" || ev.data?.pluginId !== comm.id) return;
+        if (ev.data.label) titleEl.textContent = ev.data.label;
+      };
+      window.addEventListener("message", onMeta);
+      const frame = el("iframe", {
+        src: `/dsh-host.html?plugin=${encodeURIComponent(comm.id)}`,
+        class: "dsh-plugin-frame",
+        "data-dsh-plugin": comm.id,
+        style: {
+          width: "100%",
+          flex: "1 1 auto",
+          minHeight: "0",
+          border: "0",
+          background: "var(--surface)",
+          display: "block",
+        },
+      });
+      nextPane.appendChild(el("div", { class: "page-head plugin-host-head" },
+        titleEl,
+        el("div", { class: "row" },
+          el("span", { class: "badge badge-accent" }, "DSH 兼容插件"),
+          comm.dsh?.compat === "partial" ? el("span", { class: "badge badge-warn", title: (comm.dsh.compatReasons || []).join("；") }, "部分兼容") : null,
+          el("button", { type: "button", class: "btn btn-sm", onClick: () => { frame.src = frame.src; } }, "刷新")
+        )
+      ));
+      nextPane.appendChild(frame);
+      commitPane();
+      return;
+    }
+
+    if (currentView.startsWith("plugin:")) {
+      const [, pid, idxStr] = currentView.split(":");
+      const plugRes = await api("GET", "/api/plugins").catch(() => ({ community: [] }));
+      if (navSeq !== myNavSeq) { nextPane.remove(); return; }
+      const comm = (plugRes.community || []).find((x) => x.id === pid && x.enabled);
+      const panel = idxStr === "page" ? comm?.page : comm?.panels?.[Number(idxStr || 0)];
+      if (!comm || !panel) {
+        nextPane.appendChild(el("div", { class: "card muted", style: { margin: "14px" } }, "该社区插件未启用或面板不存在。"));
+        commitPane();
+        return;
+      }
+      nextPane.appendChild(el("div", { class: "page-head plugin-host-head" },
+        el("h1", { class: "page-title" }, `${comm.name} · ${panel.title || "扩展页面"}`),
+        el("span", { class: "badge" }, "沙箱插件")
+      ));
+      const frameWrap = el("div", { style: { flex: "1 1 auto", minHeight: "0", display: "flex", flexDirection: "column" } }, mountPluginFrame(comm.id, panel.file, { view: currentView }));
+      nextPane.appendChild(frameWrap);
+      commitPane();
+      return;
+    }
+
+    const renderer = VIEWS[currentView] || VIEWS.home;
+    try {
+      await renderer(nextPane, ctx, currentParams);
+      commitPane();
+    } catch (e) {
+      if (navSeq !== myNavSeq) { nextPane.remove(); return; }
+      clear(nextPane);
+      nextPane.appendChild(el("div", { class: "card col" },
+        el("strong", null, "页面加载遇到问题"),
+        el("span", { class: "muted" }, e.message || String(e)),
+        el("button", { type: "button", class: "btn btn-sm", onClick: () => go(currentView, currentParams) }, "重试")
+      ));
+      commitPane();
+    }
+  }
+
+  let topbarSeq = 0;
+  let lastUpdateEventAt = 0;
+  let lastAccountRefreshAt = 0;
+  let lastKnownAcc = null;
+  let topbarInFlight = null;
+  let topbarPendingOpts = null;
+
+  function mergeTopbarOpts(a, b) {
+    if (!a) return { ...b };
+    return {
+      account: Boolean(a.account || b.account),
+      balance: Boolean(a.balance || b.balance),
+      queue: Boolean(a.queue || b.queue),
+      update: Boolean(a.update || b.update),
+      cached: Boolean(a.cached && b.cached),
+      local: Boolean(a.local && b.local),
+    };
+  }
+
+  async function refreshTopbar(opts = {}) {
+    const normalized = {
+      account: opts.account !== false,
+      balance: opts.balance !== false,
+      queue: opts.queue !== false,
+      update: opts.update !== false,
+      cached: Boolean(opts.cached),
+      local: Boolean(opts.local),
+    };
+    if (topbarInFlight) {
+      topbarPendingOpts = mergeTopbarOpts(topbarPendingOpts, normalized);
+      return topbarInFlight;
+    }
+    let next = normalized;
+    const run = (async () => {
+      while (next) {
+        const cur = next;
+        next = null;
+        await doRefreshTopbar(cur);
+        if (topbarPendingOpts) {
+          next = topbarPendingOpts;
+          topbarPendingOpts = null;
+        }
+      }
+    })();
+    topbarInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (topbarInFlight === run) topbarInFlight = null;
+    }
+  }
+
+  async function doRefreshTopbar({ account = true, balance = true, queue: wantQueue = true, update: wantUpdate = true, cached = false, local = false } = {}) {
+    const mySeq = ++topbarSeq;
+    const startedAt = Date.now();
+    const qSuffix = local ? "?local=1" : (cached ? "?cached=1" : "");
+    // #255 & #276 & #391: scope each refresh to only the slices that actually changed
+    // and support instant local SQLite snapshots (?local=1) on cold start.
+    const [accRes, bal, queue, upd] = await Promise.all([
+      account ? api("GET", `/api/account${qSuffix}`).catch(() => null) : Promise.resolve(undefined),
+      balance ? api("GET", `/api/account/balance${qSuffix}`).catch(() => null) : Promise.resolve(undefined),
+      wantQueue ? api("GET", "/api/queue").catch(() => null) : Promise.resolve(undefined),
+      wantUpdate ? api("GET", "/api/update").catch(() => null) : Promise.resolve(undefined),
+    ]);
+    // #249: overlapping refreshes resolve out of order; only the newest may paint.
+    if (mySeq !== topbarSeq) return;
+
+    if (accRes !== undefined && accRes !== null) {
+      lastKnownAcc = accRes;
+      lastAccountRefreshAt = Date.now();
+    }
+    const acc = accRes !== undefined ? accRes : lastKnownAcc;
+
+    const accBtn = document.getElementById("btn-account");
+    const ecoBtn = document.getElementById("btn-economy");
+    const ecoPop = document.getElementById("economy-popover");
+    const qBtn = document.getElementById("btn-queue");
+    const qCnt = document.getElementById("queue-count");
+    const siteBase = acc?.siteBase || "https://handraw-style.com";
+
+    if (acc !== null) {
+      if (ecoBtn && ecoPop) {
+        if (!acc.loggedIn) {
+          ecoBtn.classList.add("hidden");
+          ecoBtn.dataset.sig = "";
+          if (typeof ecoPop.hidePopover === "function") {
+            try { ecoPop.hidePopover(); } catch {}
+          }
+          clear(ecoPop);
+        } else if (bal !== undefined && bal !== null && !(bal.localCache && !bal.economy)) {
+          const eco = parseEconomy({ ...bal, loggedIn: true });
+          const pillText = formatEconomyPillText(eco);
+          const ecoSig = JSON.stringify([pillText, Boolean(eco.hasData), Boolean(eco.offline), eco.cashCents, eco.points, eco.freeRemaining, eco.checkin?.checkedInToday, eco.checkin?.monthCount, siteBase]);
+          ecoBtn.classList.remove("hidden");
+          ecoBtn.classList.toggle("is-muted", !eco.hasData);
+          if (ecoBtn.textContent !== pillText) ecoBtn.textContent = pillText;
+          if (ecoBtn.dataset.sig !== ecoSig) {
+            ecoBtn.dataset.sig = ecoSig;
+            renderEconomyPopover(ecoPop, eco, siteBase);
+          }
+        }
+      }
+
+      if (accRes !== undefined && accRes !== null) {
+        const name = acc.user?.displayName || acc.user?.username || acc.user?.name || "用户";
+        const accSig = JSON.stringify([Boolean(acc.loggedIn), name, acc.user?.avatarUrl || "", acc.siteBase || ""]);
+        // #249: rebuilding the avatar <img> on every refresh makes it flicker.
+        if (accBtn && accBtn.dataset.sig !== accSig) {
+          accBtn.dataset.sig = accSig;
+          const label = acc.loggedIn ? `${name} · 账号设置` : "登录";
+          accBtn.classList.toggle("account-avatar", Boolean(acc.loggedIn));
+          accBtn.setAttribute("aria-label", label);
+          accBtn.title = label;
+          clear(accBtn);
+          if (acc.loggedIn) {
+            const fallback = el("span", { "aria-hidden": "true" }, Array.from(name.trim())[0]?.toUpperCase() || "用");
+            accBtn.appendChild(fallback);
+            if (acc.user?.avatarUrl) {
+              try {
+                const src = new URL(acc.user.avatarUrl, acc.siteBase);
+                if (src.protocol === "https:" || src.protocol === "http:") {
+                  const img = el("img", {
+                    src: remoteThumb(src.href, 96), alt: "", class: "account-avatar-img",
+                    referrerpolicy: "no-referrer",
+                    "data-local-fallback": "1",
+                    onLoad: () => fallback.classList.add("hidden"),
+                    onError: () => { img.remove(); fallback.classList.remove("hidden"); },
+                  });
+                  accBtn.appendChild(img);
+                }
+              } catch {}
+            }
+          } else {
+            accBtn.textContent = "登录";
+          }
+        }
+      }
+    }
+    if (qBtn && qCnt && queue !== undefined && queue !== null) {
+      const rawCount = Number.isFinite(Number(queue?.count))
+        ? Number(queue.count)
+        : (Array.isArray(queue?.active) ? queue.active.length : (Number.isFinite(Number(queue?.active)) ? Number(queue.active) : 0));
+      const cnt = Math.max(0, Math.trunc(rawCount));
+      const nextText = cnt > 0 ? `绘图中 ${cnt}` : "0";
+      if (qCnt.textContent !== nextText) qCnt.textContent = nextText;
+      qBtn.title = cnt > 0 ? `后台有 ${cnt} 张图正在绘制，点击查看队列` : "后台任务队列";
+      qBtn.classList.toggle("hidden", cnt <= 0);
+    }
+    // An update event newer than this refresh already painted fresher progress.
+    if (upd !== undefined && upd !== null && startedAt >= lastUpdateEventAt) renderTopbarUpdate(upd);
+  }
+
+  // Paints only the topbar update button. Update events carry the full status,
+  // so download progress repaints this button alone instead of the topbar (#249).
+  function renderTopbarUpdate(upd) {
+    upd = upd || {};
+    const updBtn = document.getElementById("btn-update");
+    latestUpdateStatus = upd;
+    if (updBtn && !updatingNow && !updateFeedbackHold) {
+      const hasUpd = Boolean(upd.available || upd.ready || upd.resourceNew || upd.downloading);
+      updBtn.classList.toggle("hidden", !hasUpd);
+      updBtn.classList.toggle("btn-update-ready", Boolean(upd.ready));
+      if (upd.downloading) {
+        const pct = Math.max(0, Math.min(100, Number(upd.progress || 0)));
+        // Same label rule as the settings page: a missing mode means auto.
+        const label = (upd.autoMode || "auto") === "auto"
+          ? (pct > 0 ? `后台下载 ${pct}%` : "后台下载更新…")
+          : (pct > 0 ? `下载中 ${pct}%` : "下载更新中…");
+        setTopbarUpdateBtn("busy", label, pct, `正在后台下载并校验新版 ${upd.latest || ""}`.trim());
+      } else if (upd.ready) {
+        const readyVer = String(upd.stagedVersion || upd.latest || "").replace(/^v/i, "").trim();
+        const verTag = readyVer ? `v${readyVer}` : "新版";
+        const tip = upd.applyFailed
+          ? "上次退出自动替换未成功，点击立即重启升级或手动重装"
+          : (upd.autoApplyOnQuit
+            ? `${verTag} 已在后台校验就绪：点击立即重启升级，或在关闭软件时自动生效`
+            : `${verTag} 已下载完成，点击重启并升级`);
+        setTopbarUpdateBtn("idle", `${verTag} 已就绪 · 重启升级`, 100, tip);
+        maybeShowUpdateReadyToast(upd);
+      } else {
+        const tip = upd.autoMode === "auto"
+          ? "已开启自动更新，空闲时会自动后台下载；也可点击立即更新"
+          : "点击立即更新";
+        setTopbarUpdateBtn("idle", upd.latest ? `发现新版 v${String(upd.latest).replace(/^v/i, "")}` : "更新", 0, tip);
+      }
+    }
+  }
+
+  let updateReadyToastShownVer = "";
+  function maybeShowUpdateReadyToast(upd) {
+    if (!upd?.ready) return;
+    const ver = String(upd.latest || upd.stagedVersion || "").replace(/^v/i, "").trim();
+    if (!ver) return;
+    const storeKey = `handraw_upd_toast_v:${ver}`;
+    if (updateReadyToastShownVer === ver) return;
+    try {
+      if (localStorage.getItem(storeKey) === "1") return;
+    } catch {}
+    updateReadyToastShownVer = ver;
+    const region = document.getElementById("toast-region");
+    if (!region) return;
+    const existing = region.querySelector(".toast-update-ready");
+    if (existing) existing.remove();
+    const markDismissed = () => {
+      try { localStorage.setItem(storeKey, "1"); } catch {}
+      node.remove();
+    };
+    const subText = upd.applyFailed
+      ? "上次退出自动安装被拦截，请点击立即重启或手动覆盖安装"
+      : (upd.autoApplyOnQuit
+        ? "不点也会在关闭软件后自动完成升级"
+        : "点击立即重启即可切换到最新版本");
+    const node = el("div", { class: "toast toast-update-ready", role: "status", "aria-live": "polite" },
+      el("div", { class: "toast-update-body" },
+        el("strong", null, `手绘风 v${ver} 已准备就绪`),
+        el("span", { class: "toast-update-sub" }, subText)
+      ),
+      el("div", { class: "toast-update-actions" },
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-primary",
+          onClick: () => {
+            markDismissed();
+            runImmediateUpdate();
+          },
+        }, "立即重启"),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm",
+          onClick: markDismissed,
+        }, upd.autoApplyOnQuit ? "退出时自动升级" : "稍后")
+      )
+    );
+    region.appendChild(node);
+  }
+
+  let updateFeedbackHold = false;
+  let updateFeedbackTimer = null;
+
+  function setTopbarUpdateBtn(state, label, pct = 0, titleText = "") {
+    const updBtn = document.getElementById("btn-update");
+    if (!updBtn) return;
+    const clampedPct = Math.max(0, Math.min(100, Number(pct || 0)));
+    const nextSig = `${state}|${label}|${clampedPct}|${titleText}`;
+    if (updBtn.dataset.renderSig === nextSig) return;
+    updBtn.dataset.renderSig = nextSig;
+
+    updBtn.classList.add("btn-update-inline");
+    const prevState = updBtn.dataset.state;
+    updBtn.dataset.state = state;
+    updBtn.style.setProperty("--upd-pct", `${clampedPct}%`);
+    updBtn.disabled = state === "busy";
+    updBtn.setAttribute("aria-busy", String(state === "busy"));
+    if (titleText) updBtn.title = titleText;
+
+    // #255: update label in-place when staying in the same state so the spinner
+    // and button subtree are not destroyed & recreated on every progress tick.
+    const existingLabel = prevState === state ? updBtn.querySelector(".upd-label") : null;
+    if (existingLabel) {
+      if (existingLabel.textContent !== label) existingLabel.textContent = label;
+      return;
+    }
+    clear(updBtn);
+    if (state === "busy") {
+      updBtn.append(
+        el("span", { class: "upd-spinner", "aria-hidden": "true" }),
+        el("span", { class: "upd-label" }, label)
+      );
+    } else if (state === "done") {
+      updBtn.append(
+        el("span", { class: "upd-check", "aria-hidden": "true" }, "✓"),
+        el("span", { class: "upd-label" }, label)
+      );
+    } else {
+      updBtn.append(el("span", { class: "upd-label" }, label));
+    }
+  }
+
+  // Daily check-in (#250). The website decides the reward and enforces all
+  // limits; the client only avoids sending the same request twice.
+  let checkinInFlight = false;
+  function buildCheckinRow(state) {
+    const monthText = state.monthLimit > 0 ? `本月 ${state.monthCount}/${state.monthLimit}` : "";
+    const capped = state.monthLimit > 0 && state.monthCount >= state.monthLimit;
+    const btn = el("button", {
+      type: "button",
+      class: "btn btn-sm" + (state.checkedInToday || capped ? "" : " btn-primary"),
+      disabled: state.checkedInToday || capped || checkinInFlight,
+      onClick: async () => {
+        if (checkinInFlight) return;
+        checkinInFlight = true;
+        btn.disabled = true;
+        btn.textContent = "签到中…";
+        try {
+          const res = await api("POST", "/api/account/checkin", {});
+          const bonus = Number(res?.bonus || 0);
+          toast(bonus > 0 ? `签到成功，社区积分 +${bonus}` : "已签到（本月签到奖励已达上限）");
+          btn.textContent = "今日已签到";
+        } catch (e) {
+          toast(e?.message || "签到失败，请稍后再试");
+          btn.disabled = false;
+          btn.textContent = `今日签到 +${state.units}`;
+        } finally {
+          checkinInFlight = false;
+          refreshTopbar();
+        }
+      },
+    }, state.checkedInToday ? "今日已签到" : (capped ? "本月已达上限" : `今日签到 +${state.units}`));
+    return el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center", gap: "8px" } },
+      el("span", { class: "muted" }, ["每日签到", monthText].filter(Boolean).join(" · ")),
+      btn
+    );
+  }
+
+  function buildEconomyDetailsNode(eco, siteBase, onClose) {
+    const wrap = el("div", { class: "col", style: { gap: "10px" } });
+    if (eco.hasData) {
+      const grid = el("div", { class: "economy-pop-grid" },
+        el("div", { class: "economy-stat" },
+          el("span", { class: "muted" }, "余额"),
+          el("strong", null, eco.balanceMicros !== null ? formatYuanMicros(eco.balanceMicros, 2, 4) : "--"),
+          eco.heldMicros > 0 ? el("span", { class: "muted" }, `冻结中 ${formatYuanMicros(eco.heldMicros, 2, 4)}`) : null
+        ),
+        el("div", { class: "economy-stat" },
+          el("span", { class: "muted" }, "社区积分"),
+          el("strong", null, eco.points !== null ? String(eco.points) : "--"),
+          eco.pendingPoints > 0 ? el("span", { class: "muted" }, `待结算 +${eco.pendingPoints}`) : null
+        )
+      );
+      wrap.appendChild(grid);
+      if (eco.checkin && !eco.offline) wrap.appendChild(buildCheckinRow(eco.checkin));
+
+      if (eco.quotaTiers.length) {
+        const qList = el("div", { class: "row", style: { gap: "6px" } },
+          ...eco.quotaTiers.map((q) => el("span", { class: "badge" + (q.remaining > 0 ? " badge-ok" : "") }, `${q.resolution} 剩 ${q.remaining}`))
+        );
+        wrap.appendChild(el("div", { class: "col", style: { gap: "4px" } },
+          el("span", { class: "muted" }, "免费生图额度"),
+          qList
+        ));
+      }
+    }
+    const hint = economySyncHint(eco);
+    if (hint) {
+      wrap.appendChild(el("div", { class: "economy-hint" }, hint));
+    }
+    wrap.appendChild(el("div", { class: "row", style: { justifyContent: "flex-end", paddingTop: "4px", borderTop: "1px solid var(--line)" } },
+      el("button", {
+        type: "button",
+        class: "btn btn-sm",
+        onClick: async () => {
+          await refreshTopbar();
+          toast("已刷新资产状态");
+        },
+      }, "刷新"),
+      el("button", {
+        type: "button",
+        class: "btn btn-sm",
+        onClick: () => openURL(`${siteBase.replace(/\/+$/, "")}/?view=wallet`),
+      }, "充值钱包 ↗"),
+      el("button", {
+        type: "button",
+        class: "btn btn-sm btn-primary",
+        onClick: () => {
+          onClose?.();
+          go("settings", { anchor: "settings-account" });
+        },
+      }, "账户设置")
+    ));
+    return wrap;
+  }
+
+  function renderEconomyPopover(popEl, eco, siteBase) {
+    clear(popEl);
+    popEl.appendChild(el("div", { class: "economy-pop-head" },
+      el("strong", null, "账户资产明细"),
+      eco.offline ? el("span", { class: "badge badge-warn" }, "离线缓存") : null
+    ));
+    popEl.appendChild(buildEconomyDetailsNode(eco, siteBase, () => {
+      if (typeof popEl.hidePopover === "function") {
+        try { popEl.hidePopover(); } catch {}
+      }
+    }));
+  }
+
+  async function runImmediateUpdate() {
+    if (updatingNow) return;
+    const updBtn = document.getElementById("btn-update");
+    clearTimeout(updateFeedbackTimer);
+    updateFeedbackHold = false;
+    updatingNow = true;
+    if (updBtn) {
+      updBtn.classList.remove("hidden");
+      setTopbarUpdateBtn("busy", "准备更新…", 6, "正在检查并执行更新");
+    }
+    try {
+      const st = await api("GET", "/api/update").catch(() => latestUpdateStatus || {});
+      let didResourceUpdate = false;
+      if (st.resourceNew) {
+        setTopbarUpdateBtn("busy", "更新资源中…", 10, "正在增量更新本地资源包");
+        const r = await api("POST", "/api/update/resources");
+        if (r?.updated) {
+          didResourceUpdate = true;
+        }
+      }
+      const afterRes = await api("GET", "/api/update").catch(() => st);
+      if (afterRes.ready) {
+        setTopbarUpdateBtn("busy", "正在重启…", 100, "正在应用新版本并重启客户端");
+        await api("POST", "/api/update/apply");
+        return;
+      }
+      if (afterRes.available) {
+        setTopbarUpdateBtn("busy", "下载更新…", Math.max(8, Number(afterRes.progress || 0)), "正在下载客户端新版安装包");
+        if (!afterRes.downloading) {
+          await api("POST", "/api/update/download");
+        }
+        const deadline = Date.now() + 10 * 60 * 1000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 600));
+          const cur = await api("GET", "/api/update").catch(() => null);
+          if (!cur) continue;
+          if (cur.ready) {
+            setTopbarUpdateBtn("busy", "正在重启…", 100, "正在应用新版本并重启客户端");
+            await api("POST", "/api/update/apply");
+            return;
+          }
+          if (cur.downloading) {
+            const pct = Math.max(0, Math.min(100, Number(cur.progress || 0)));
+            setTopbarUpdateBtn("busy", pct > 0 ? `下载中 ${pct}%` : "下载更新…", pct, `正在下载新版 ${cur.latest || ""}`);
+          }
+          if (!cur.downloading && cur.error) {
+            throw new Error(cur.error);
+          }
+          if (!cur.downloading && !cur.available) {
+            break;
+          }
+        }
+      }
+      updatingNow = false;
+      updateFeedbackHold = true;
+      setTopbarUpdateBtn("done", didResourceUpdate ? "已更新" : "已是最新", 100, "更新已完成");
+      updateFeedbackTimer = setTimeout(async () => {
+        updateFeedbackHold = false;
+        await refreshTopbar();
+      }, 2000);
+    } catch (e) {
+      updatingNow = false;
+      updateFeedbackHold = true;
+      setTopbarUpdateBtn("error", "更新失败，点击重试", 0, e?.message || "更新失败，点击重试");
+      updateFeedbackTimer = setTimeout(async () => {
+        updateFeedbackHold = false;
+        await refreshTopbar();
+      }, 4500);
+    }
+  }
+
+  settingsNavBtn?.addEventListener("click", () => go("settings"));
+  bindIntentPrefetch(settingsNavBtn, () => prefetchView("settings"));
+  document.getElementById("btn-submit-plugin")?.addEventListener("click", () => {
+    void import("./views/plugins-channels.js")
+      .then(({ openExtensionSubmitModal }) => openExtensionSubmitModal(ctx, { channel: "plugin", role: "recommend" }))
+      .catch((e) => toast(e?.message || "打开提交窗口失败"));
+  });
+  document.getElementById("btn-account")?.addEventListener("click", () => {
+    if (!isLoggedIn()) {
+      void openAuthPromptModal({
+        mode: "feature",
+        featureName: "同步账号资产与领取免费额度",
+        allowByok: true,
+      });
+      return;
+    }
+    go("settings", { anchor: "settings-account" });
+  });
+  document.getElementById("btn-update")?.addEventListener("click", () => runImmediateUpdate());
+  document.getElementById("btn-queue")?.addEventListener("click", async () => {
+    const running = await api("GET", "/api/works?limit=12").catch(() => ({ items: [] }));
+    const body = el("div", { class: "col" });
+    const list = (running.items || []).filter((r) => r.status === "queued" || r.status === "running");
+    if (!list.length) {
+      body.appendChild(el("div", { class: "muted" }, "当前没有正在进行中的任务。"));
+    } else {
+      list.forEach((r) => {
+        body.appendChild(el("div", { class: "card row", style: { justifyContent: "space-between", padding: "8px 10px" } },
+          el("span", null, `${r.title || "创作"} · ${r.status}`),
+          el("button", { type: "button", class: "btn btn-sm", onClick: () => { closeModal(); go("works", { openRun: r.id }); } }, "查看")
+        ));
+      });
+    }
+    showModal("后台生图队列", body, [el("button", { type: "button", class: "btn btn-primary", onClick: closeModal }, "关闭")]);
+  });
+
+  window.addEventListener("focus", () => {
+    const now = Date.now();
+    if (now - lastFocusRefresh < 60000) return;
+    lastFocusRefresh = now;
+    refreshTopbar({
+      account: now - lastAccountRefreshAt > 300000,
+      balance: Boolean(lastKnownAcc?.loggedIn),
+      queue: true,
+      update: false,
+      cached: true,
+    });
+  });
+
+  async function applyDeepLinkIntent(intent) {
+    if (!intent || !intent.action) return false;
+    if (intent.action === "studio") {
+      const p = {};
+      if (intent.style) p.style = intent.style;
+      if (intent.layout) p.layout = intent.layout;
+      if (intent.color) p.color = intent.color;
+      if (intent.theme) p.theme = intent.theme;
+      await go("create", p);
+      const tags = [intent.style, intent.layout, intent.color].filter(Boolean);
+      if (tags.length) {
+        toast(`已载入配方：${tags.join(" · ")}`);
+      }
+      return true;
+    }
+    if (intent.action === "article") {
+      await go("article");
+      return true;
+    }
+    if (intent.action === "canvas") {
+      await go("canvas");
+      return true;
+    }
+    if (intent.action === "asset" && intent.code) {
+      const code = String(intent.code).trim().toUpperCase();
+      let tab = "styles";
+      if (/^(SC|IG|SB|IP|EC)-/.test(code)) tab = "layouts";
+      else if (/^C-\d+/.test(code)) tab = "colors";
+      await go("atlas", { tab, q: code });
+      return true;
+    }
+    return false;
+  }
+
+  onEvent((msg) => {
+    if (msg.type === "deeplink" && msg.data) {
+      api("GET", "/api/deeplink/pending").catch(() => {});
+      void applyDeepLinkIntent(msg.data);
+      return;
+    }
+    if (msg.type === "resource_update" && updatingNow) {
+      const done = Number(msg.data?.done || 0);
+      const total = Number(msg.data?.total || 0);
+      const pct = total > 0 ? Math.round((done / total) * 100) : 25;
+      setTopbarUpdateBtn("busy", total > 0 ? `资源 ${done}/${total}` : "更新资源中…", pct, "正在增量更新本地资源包");
+      return;
+    }
+    if (msg.type === "update" && msg.data && typeof msg.data === "object") {
+      // #249: progress ticks repaint only the update button.
+      lastUpdateEventAt = Date.now();
+      renderTopbarUpdate(msg.data);
+    } else if (msg.type === "account") {
+      refreshTopbar({ account: true, balance: true, queue: false, update: false, cached: false });
+    } else if (msg.type === "balance") {
+      refreshTopbar({ account: false, balance: true, queue: false, update: false, cached: false });
+    } else if (msg.type === "job") {
+      refreshTopbar({ account: false, balance: false, queue: true, update: false });
+    } else if (msg.type === "run") {
+      const doneLike = ["done", "partial", "failed", "canceled"].includes(msg.data?.status);
+      if (doneLike) {
+        invalidateApiCache(["/api/works", "/api/account/balance", "/api/site/history"]);
+      }
+      refreshTopbar({ account: false, balance: doneLike && Boolean(lastKnownAcc?.loggedIn), queue: true, update: false, cached: false });
+    } else if (msg.type === "update") {
+      refreshTopbar({ account: false, balance: false, queue: false, update: true });
+    }
+    if (msg.type === "plugins") {
+      invalidateApiCache(["/api/plugins", "/api/plugins/market"]);
+      refreshNav();
+    }
+    if (msg.type === "skills") {
+      invalidateApiCache(["/api/skills", "/api/skills/market"]);
+    }
+    if (msg.type === "resources_changed" || msg.type === "pack" || msg.type === "resource_published") {
+      invalidateApiCache(["/api/resources/", "/api/mine/", "/api/site/discover"]);
+    }
+    if (msg.type === "recipes") {
+      invalidateApiCache(["/api/mine/recipes"]);
+    }
+    if (msg.type === "account" || msg.type === "balance") {
+      invalidateApiCache(["/api/resources/", "/api/models", "/api/mine/", "/api/account/balance", "/api/site/"]);
+    }
+    if (msg.type === "galleries") {
+      invalidateApiCache(["/api/galleries", "/api/galleries/market"]);
+      if (currentView === "atlas") go("atlas", currentParams);
+    }
+    if (msg.type === "settings") {
+      invalidateApiCache(["/api/settings", "/api/models", "/api/harnesses"]);
+      if (msg.data?.theme) setColorScheme(msg.data.theme);
+    }
+    if (msg.type === "site_models_updated") {
+      invalidateApiCache(["/api/models"]);
+      void prefetchApi("/api/models");
+    }
+    if (msg.type === "discover_updated") {
+      invalidateApiCache(["/api/site/discover"]);
+    }
+    if (msg.type === "windvane_updated") {
+      invalidateApiCache(["/api/site/windvane"]);
+    }
+    if (msg.type === "inspirations_plaza_updated") {
+      invalidateApiCache(["/api/site/inspirations"]);
+    }
+    if (msg.type === "site_history_updated") {
+      invalidateApiCache(["/api/site/history"]);
+    }
+    if (msg.type === "site_collections_updated") {
+      invalidateApiCache(["/api/site/collections"]);
+    }
+    if (msg.type === "creator_earnings_updated") {
+      invalidateApiCache(["/api/site/creator-earnings"]);
+    }
+    if (msg.type === "plugin_market_updated") {
+      invalidateApiCache(["/api/plugins/market"]);
+    }
+    if (msg.type === "gallery_market_updated") {
+      invalidateApiCache(["/api/galleries/market"]);
+    }
+    if (msg.type === "skill_market_updated") {
+      invalidateApiCache(["/api/skills/market"]);
+    }
+  });
+
+  configureAuthGateHooks({
+    onNavigate: (view, params) => go(view, params),
+    onAuthChanged: async () => {
+      await refreshTopbar({ account: true, balance: true, queue: false, update: false, cached: false });
+    },
+  });
+  connectEvents();
+  initPalette(ctx);
+  startAutoShareTopbarSync();
+  // #391: Paint local navigation + persisted SQLite topbar snapshot + initial view
+  // immediately without blocking on remote website login/balance timeouts.
+  const [, , pendingDL] = await Promise.all([
+    refreshNav(),
+    refreshTopbar({ local: true }),
+    api("GET", "/api/deeplink/pending").catch(() => null),
+  ]);
+
+  const qView = new URLSearchParams(location.search).get("view");
+  const rawInitial = (location.hash && location.hash.slice(1)) || qView || "home";
+  if (pendingDL?.pending && await applyDeepLinkIntent(pendingDL.pending)) {
+    // Handled cold-start handraw:// deep link (#199)
+  } else if (rawInitial === "settings-plugins") {
+    await go("plugins");
+  } else if (rawInitial.startsWith("settings-")) {
+    await go("settings", { anchor: rawInitial });
+  } else {
+    await go(rawInitial);
+  }
+  window.__handrawBooted = true;
+
+  // Reconcile live account & economy in the background without blocking UI interaction.
+  void refreshTopbar({ account: true, balance: true, queue: false, update: false, cached: false });
+
+  if (!settRes.settings?.privacyConsentVersion) {
+    await openPrivacyConsentDialog(settRes.settings || {}, {
+      initialGate: true,
+      onAccepted: () => {
+        refreshTopbar();
+        if (currentView === "settings") go("settings", currentParams);
+      },
+    });
+  }
+  if (!isLoggedIn()) {
+    await openAuthPromptModal({
+      mode: "welcome",
+      allowByok: true,
+    });
+  }
+}
+
+start();

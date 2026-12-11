@@ -1,0 +1,234 @@
+package desktop
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	_ "golang.org/x/image/webp"
+
+	"github.com/yang0/handraw-client/internal/server"
+)
+
+// OpenBrowser opens an http/https URL in the user's default web browser.
+func OpenBrowser(rawURL string) error {
+	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
+		return fmt.Errorf("不支持的链接协议")
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		// rundll32 avoids cmd.exe metacharacter parsing while launching default browser.
+		sysRoot := os.Getenv("SystemRoot")
+		if sysRoot == "" {
+			sysRoot = `C:\Windows`
+		}
+		cmd = exec.Command(filepath.Join(sysRoot, "System32", "rundll32.exe"), "url.dll,FileProtocolHandler", rawURL)
+	case "darwin":
+		cmd = exec.Command("open", rawURL)
+	default:
+		cmd = exec.Command("xdg-open", rawURL)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// OpenFolder opens a folder (or highlights a file on Windows/macOS) without blocking the UI thread.
+func OpenFolder(path string) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command(windowsExplorer())
+		prepareWindowsExplorerCmd(cmd, path, st.IsDir())
+	case "darwin":
+		if st.IsDir() {
+			cmd = exec.Command("open", path)
+		} else {
+			cmd = exec.Command("open", "-R", path)
+		}
+	default:
+		target := path
+		if !st.IsDir() {
+			target = filepath.Dir(path)
+		}
+		cmd = exec.Command("xdg-open", target)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// prepareClipboardImagePath ensures the file passed to the OS clipboard helper
+// is in a format natively supported by that platform's clipboard API (#414):
+//   - Windows GDI+ System.Drawing.Image.FromFile fails with OutOfMemoryException
+//     on WebP files, so non-PNG/JPEG/GIF/BMP inputs are transcoded to a temp PNG.
+//   - macOS osascript reads bytes as «class PNGf», so non-PNG inputs are
+//     transcoded to a temp PNG for reliable pasting into WeChat/Docs/Figma.
+func prepareClipboardImagePath(path, targetOS string) (string, func(), error) {
+	noop := func() {}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", noop, err
+	}
+	head := make([]byte, 16)
+	n, rErr := f.Read(head)
+	_ = f.Close()
+	if rErr != nil && n == 0 {
+		return "", noop, rErr
+	}
+	head = head[:n]
+	isPNG := len(head) >= 8 && bytes.Equal(head[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	isJPEG := len(head) >= 2 && head[0] == 0xFF && head[1] == 0xD8
+	isGIF := len(head) >= 6 && (bytes.HasPrefix(head, []byte("GIF87a")) || bytes.HasPrefix(head, []byte("GIF89a")))
+	isBMP := len(head) >= 2 && head[0] == 'B' && head[1] == 'M'
+
+	switch targetOS {
+	case "windows":
+		if isPNG || isJPEG || isGIF || isBMP {
+			return path, noop, nil
+		}
+	case "darwin":
+		if isPNG {
+			return path, noop, nil
+		}
+	default:
+		return path, noop, nil
+	}
+
+	src, err := os.Open(path)
+	if err != nil {
+		return "", noop, err
+	}
+	img, _, err := image.Decode(src)
+	_ = src.Close()
+	if err != nil {
+		return "", noop, fmt.Errorf("解码图片格式失败：%w", err)
+	}
+	tmp, err := os.CreateTemp("", "handraw-clip-*.png")
+	if err != nil {
+		return "", noop, err
+	}
+	tmpPath := tmp.Name()
+	if err := png.Encode(tmp, img); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", noop, fmt.Errorf("转码临时 PNG 失败：%w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", noop, err
+	}
+	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
+}
+
+// CopyImageFile puts an image file onto the OS clipboard so the user can paste into WeChat / Docs.
+func CopyImageFile(path string) error {
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	clipPath, cleanup, err := prepareClipboardImagePath(path, runtime.GOOS)
+	if err != nil {
+		return fmt.Errorf("复制图片失败：%w", err)
+	}
+	defer cleanup()
+
+	switch runtime.GOOS {
+	case "windows":
+		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-STA", "-Command",
+			`[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile($env:HANDRAW_CLIP_PATH); try { [System.Windows.Forms.Clipboard]::SetImage($img) } finally { $img.Dispose() }`)
+		hideDesktopSubprocessWindow(cmd)
+		cmd.Env = append(os.Environ(), "HANDRAW_CLIP_PATH="+clipPath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("复制图片失败：%w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	case "darwin":
+		cmd := exec.Command("osascript", "-e", `on run argv`, "-e", `set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)`, "-e", `end run`, clipPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("复制图片失败：%w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	default:
+		return fmt.Errorf("当前系统不支持命令行复制图片")
+	}
+}
+
+// CopyTextOS writes plain UTF-8 text to the OS clipboard.
+func CopyTextOS(text string) error {
+	switch runtime.GOOS {
+	case "windows":
+		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-STA", "-Command",
+			`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::SetText($env:HANDRAW_CLIP_TEXT)`)
+		hideDesktopSubprocessWindow(cmd)
+		cmd.Env = append(os.Environ(), "HANDRAW_CLIP_TEXT="+text)
+		return cmd.Run()
+	case "darwin":
+		cmd := exec.Command("pbcopy")
+		cmd.Stdin = strings.NewReader(text)
+		return cmd.Run()
+	default:
+		cmd := exec.Command("xclip", "-selection", "clipboard")
+		cmd.Stdin = strings.NewReader(text)
+		return cmd.Run()
+	}
+}
+
+// PickDirectoryOS opens a native OS folder selection dialog and returns the
+// chosen directory path (or empty string if canceled).
+func PickDirectoryOS() (string, error) {
+	switch runtime.GOOS {
+	case "windows":
+		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-STA", "-Command",
+			`Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择文件夹'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }`)
+		hideDesktopSubprocessWindow(cmd)
+		out, err := cmd.Output()
+		if err != nil {
+			return "", fmt.Errorf("打开目录选择器失败：%w", err)
+		}
+		return strings.TrimSpace(string(out)), nil
+	case "darwin":
+		cmd := exec.Command("osascript", "-e", `POSIX path of (choose folder with prompt "选择文件夹")`)
+		out, err := cmd.Output()
+		if err != nil {
+			return "", nil
+		}
+		return strings.TrimRight(strings.TrimSpace(string(out)), "/"), nil
+	default:
+		return "", fmt.Errorf("当前系统不支持原生目录选择器")
+	}
+}
+
+type webHost struct{}
+
+// WebHost returns a server.Host backed by OS tools for `handraw web` debug mode.
+func WebHost() server.Host { return webHost{} }
+
+func (webHost) OpenURL(url string) error     { return OpenBrowser(url) }
+func (webHost) OpenPath(path string) error   { return OpenFolder(path) }
+func (webHost) CopyImage(path string) error  { return CopyImageFile(path) }
+func (webHost) CopyText(text string) error   { return CopyTextOS(text) }
+func (webHost) PickDirectory() (string, error) { return PickDirectoryOS() }
+func (webHost) ShowMain()                    {}
+func (webHost) HideQuick()                   {}
+func (webHost) Restart()                     {}
+func (webHost) Quit()                        {}
+func (webHost) SetHotkey(string) error       { return nil }
+func (webHost) SetAutoStart(enabled bool) error { return SetAutoStart(enabled) }

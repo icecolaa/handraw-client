@@ -1,0 +1,746 @@
+import { api, bindRemoteImgRetry, clear, el, isLoggedIn, localImg, onEvent, openAuthPromptModal, openURL, remoteThumb, toast } from "../api.js";
+import { mountSlotPanels } from "../plugins-host.js";
+import { createCardSizeSwitcher, masonry } from "../masonry.js";
+import { openInspirationRemixModal, openWorkRemixModal } from "./work-remix-modal.js";
+
+const discoveryLabels = { work: "作品", inspiration: "灵感", style: "画风", layout: "图型", topic: "论坛" };
+
+function openWebsite(url) {
+  void openURL(url).catch((error) => toast(error.message));
+}
+
+function discoveryCard(item, siteBase, ctx) {
+  let image;
+  let absImageUrl = "";
+  if (item.image) {
+    const src = new URL(item.image, `${siteBase.replace(/\/+$/, "")}/`);
+    if (src.protocol === "https:" || src.protocol === "http:") {
+      absImageUrl = src.href;
+      const ratio = Math.min(3, Math.max(0.5, Number(item.aspectRatio) || (item.kind === "topic" ? 4 / 3 : 3 / 4)));
+      image = bindRemoteImgRetry(el("img", {
+        class: "discover-image", src: remoteThumb(src.href, 480), alt: "", loading: "lazy", decoding: "async",
+        style: { aspectRatio: `auto ${ratio}` },
+      }), { retries: 2, placeholderText: "图片加载失败 · 点击重试" });
+    }
+  }
+  const resource = item.kind === "style" || item.kind === "layout";
+  const isInsp = item.kind === "inspiration";
+  const rawSummary = item.summary || (isInsp && Array.isArray(item.tags) && item.tags.length ? item.tags.map((t) => `#${t}`).join(" ") : "");
+  const summary = rawSummary.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 110);
+  const openCard = (event) => {
+    event.preventDefault();
+    if (item.kind === "work" && item.id) {
+      openWorkRemixModal(item.id, ctx, {
+        title: item.title,
+        author: item.author,
+        href: item.href,
+        image: absImageUrl,
+        siteBase,
+      });
+      return;
+    }
+    if (isInsp && item.id) {
+      openInspirationRemixModal(item.id, ctx, {
+        title: item.title,
+        siteBase,
+      });
+      return;
+    }
+    openWebsite(item.href);
+  };
+  const badgeText = isInsp
+    ? `${discoveryLabels.inspiration}${item.price > 0 ? ` · ${item.price}积分` : ""}`
+    : (discoveryLabels[item.kind] || item.kind) + (resource ? ` · ${item.id}` : "");
+  const primary = el("a", {
+    class: "discover-primary", href: item.href,
+    onClick: openCard,
+  }, image, el("div", { class: "style-body" },
+    el("span", { class: "style-code" }, badgeText),
+    el("h3", { class: "style-name", title: item.title }, item.title),
+    summary ? el("p", { class: "style-traits discover-excerpt" }, summary) : null,
+    item.author ? el("div", { class: "muted discover-author" }, item.author) : null
+  ));
+
+  let footer = null;
+  if (isInsp && item.id) {
+    footer = el("footer", { class: "discover-footer discover-work-actions" },
+      el("button", {
+        type: "button",
+        class: "btn btn-sm btn-primary",
+        onClick: () => openInspirationRemixModal(item.id, ctx, {
+          title: item.title,
+          siteBase,
+        }),
+      }, "💡 查看灵感 / 做同款")
+    );
+  } else if (item.kind === "work" && item.id) {
+    footer = el("footer", { class: "discover-footer discover-work-actions" },
+      el("button", {
+        type: "button",
+        class: "btn btn-sm",
+        onClick: async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          try {
+            const res = await api("POST", "/api/inspirations", {
+              title: item.title || "社区作品",
+              imageUrl: absImageUrl,
+              prompt: summary || item.title || "",
+              source: "community",
+              sourceUrl: item.href || "",
+              sourceAuthor: item.author || "",
+              workId: item.id,
+              syncCollection: true,
+            });
+            btn.textContent = "★ 已收藏";
+            const savedFolder = res?.item?.folder;
+            toast(savedFolder ? `已收进灵感库「${savedFolder}」` : "已收进灵感库");
+          } catch (err) {
+            btn.disabled = false;
+            toast(err?.message || "收藏失败");
+          }
+        },
+      }, "★ 收藏"),
+      el("button", {
+        type: "button",
+        class: "btn btn-sm btn-primary",
+        onClick: () => openWorkRemixModal(item.id, ctx, {
+          title: item.title,
+          author: item.author,
+          href: item.href,
+          image: absImageUrl,
+          siteBase,
+        }),
+      }, "✨ 做同款"),
+      item.extraWorkCount > 0 && item.moreHref
+        ? el("a", {
+          class: "discover-more", href: item.moreHref,
+          "aria-label": `更多 +${item.extraWorkCount}，查看 ${item.author || item.authorKey} 的全部作品`,
+          onClick: (event) => { event.preventDefault(); openWebsite(item.moreHref); },
+        }, `+${item.extraWorkCount}`)
+        : null
+    );
+  }
+  return el("article", { class: "style-card discover-card discover-" + item.kind }, primary, footer);
+}
+
+function mountDiscovery(root, initialBase, ctx) {
+  let siteBase = initialBase || "https://handraw-style.com";
+  const stage = el("div", { "aria-live": "polite" });
+  root.appendChild(el("section", { class: "discover-section", "aria-labelledby": "discover-title" },
+    el("div", { class: "page-head" },
+      el("h2", { id: "discover-title" }, "发现"),
+      el("div", { class: "row", style: { gap: "6px" } },
+        el("button", { type: "button", class: "btn btn-sm", onClick: () => ctx.go("inspirations", { tab: "plaza" }) }, "💡 社区灵感广场"),
+        el("button", { type: "button", class: "btn btn-sm", onClick: () => openWebsite(`${siteBase.replace(/\/+$/, "")}/`) }, "浏览全部 ↗")
+      )
+    ), stage
+  ));
+
+  function unavailable() {
+    stage.appendChild(el("div", { class: "card row muted" }, "暂时无法加载网站内容。",
+      el("button", { type: "button", class: "btn btn-sm", onClick: load }, "重试")));
+  }
+
+  let io = null;
+  let unsubDiscover = null;
+
+  function cleanupObservers() {
+    if (io) {
+      io.disconnect();
+      io = null;
+    }
+    if (unsubDiscover) {
+      unsubDiscover();
+      unsubDiscover = null;
+    }
+  }
+
+  function renderDiscoverItems(feed) {
+    cleanupObservers();
+    clear(stage);
+    if (!feed.items?.length) {
+      if (feed.offline) unavailable();
+      else stage.appendChild(el("p", { class: "muted" }, "暂无发现内容。"));
+      return;
+    }
+    if (feed.offline) stage.appendChild(el("p", { class: "muted" }, "暂时无法连接网站，正在显示本地缓存。"));
+    const grid = masonry({ class: "discover-grid" });
+    const sentinel = el("div", { style: { height: "20px" } });
+    const allItems = feed.items;
+    const batchSize = 16;
+    let offset = 0;
+    const appendBatch = () => {
+      const slice = allItems.slice(offset, offset + batchSize);
+      offset += slice.length;
+      slice.forEach((item) => grid.appendChild(discoveryCard(item, siteBase, ctx)));
+      if (offset >= allItems.length) {
+        sentinel.remove();
+        if (io) {
+          io.disconnect();
+          io = null;
+        }
+      }
+    };
+    stage.append(grid, sentinel);
+    appendBatch();
+    if (offset < allItems.length && typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver((entries) => {
+        if (!stage.isConnected) {
+          cleanupObservers();
+          return;
+        }
+        if (entries.some((e) => e.isIntersecting)) appendBatch();
+      }, { rootMargin: "320px" });
+      io.observe(sentinel);
+    } else if (offset < allItems.length) {
+      while (offset < allItems.length) appendBatch();
+    }
+  }
+
+  async function load({ swr = true } = {}) {
+    if (!stage.childElementCount) {
+      stage.replaceChildren(el("p", { class: "muted" }, "正在加载发现内容…"));
+    }
+    try {
+      const feed = await api("GET", swr ? "/api/site/discover?swr=1" : "/api/site/discover");
+      if (!stage.isConnected) return;
+      siteBase = feed.siteBase || siteBase;
+      renderDiscoverItems(feed);
+      if (feed.stale) {
+        unsubDiscover = onEvent((msg) => {
+          if (!stage.isConnected) {
+            cleanupObservers();
+            return;
+          }
+          if (msg?.type === "discover_updated") {
+            cleanupObservers();
+            // Silently swap in fresh discovery items only when user is still near top
+            // so reading/scrolling further down never jumps unexpectedly (#321).
+            if ((window.scrollY || 0) < 220) {
+              void load({ swr: false });
+            }
+          }
+        });
+      }
+    } catch {
+      if (!stage.isConnected) return;
+      clear(stage);
+      unavailable();
+    }
+  }
+
+  void load();
+}
+
+const WINDVANE_DEFAULT_VISIBLE = 6;
+
+function splitLeadSnippet(raw) {
+  const clean = String(raw || "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return { headline: "", body: "" };
+  for (const sep of ["：", ": "]) {
+    const idx = clean.indexOf(sep);
+    if (idx >= 8 && idx <= 34) {
+      const head = clean.slice(0, idx).trim();
+      const rest = clean.slice(idx + sep.length).trim();
+      if (head && rest.length >= 16) {
+        return { headline: head, body: rest };
+      }
+    }
+  }
+  return { headline: "", body: clean };
+}
+
+function windvaneRow(item, idx) {
+  const num = item.columnNo || String(idx + 1).padStart(2, "0");
+  const isTop = idx < 3;
+  const mainTitle = item.cleanTitle || item.title || "未命名专栏";
+  const fullTooltip = item.subtitle ? `${mainTitle}：${item.subtitle}` : (item.title || mainTitle);
+
+  return el("a", {
+    class: "home-briefing-row",
+    href: item.href,
+    title: fullTooltip,
+    onClick: (event) => {
+      event.preventDefault();
+      openWebsite(item.href);
+    },
+  },
+    el("span", { class: "home-briefing-no" + (isTop ? " is-top" : "") }, num),
+    el("span", { class: "home-briefing-row-text" },
+      el("span", { class: "home-briefing-row-title" }, mainTitle),
+      item.subtitle ? el("span", { class: "home-briefing-row-sub" }, ` · ${item.subtitle}`) : null
+    ),
+    item.imageCount > 0 ? el("span", { class: "home-briefing-pic" }, `${item.imageCount} 图`) : null,
+    el("span", { class: "home-briefing-arrow", "aria-hidden": "true" }, "↗")
+  );
+}
+
+function mountWindvane(root, initialBase) {
+  let siteBase = initialBase || "https://handraw-style.com";
+  let boardHref = `${siteBase.replace(/\/+$/, "")}/forum/?category=windvane`;
+  let expanded = false;
+  let currentFeed = null;
+
+  const dateBadge = el("span", { class: "home-briefing-date", hidden: true });
+  const metaText = el("span", { class: "home-briefing-meta muted", hidden: true });
+  const offlineBadge = el("span", { class: "home-briefing-offline", hidden: true }, "离线缓存");
+  const stage = el("div", { class: "home-briefing-stage", "aria-live": "polite" });
+
+  const refreshBtn = el("button", {
+    type: "button",
+    class: "btn btn-sm home-briefing-btn",
+    onClick: () => void load({ swr: false, refresh: true }),
+  }, "↻ 刷新");
+  const moreBtn = el("button", {
+    type: "button",
+    class: "btn btn-sm home-briefing-btn",
+    onClick: () => openWebsite(boardHref),
+  }, "论坛阅读 ↗");
+
+  const section = el("section", { class: "home-briefing", "aria-labelledby": "home-windvane-title" },
+    el("header", { class: "home-briefing-head" },
+      el("div", { class: "home-briefing-brand" },
+        el("span", { class: "home-briefing-dot", "aria-hidden": "true" }),
+        el("h1", { id: "home-windvane-title", class: "home-briefing-title" }, "每日风向标"),
+        dateBadge,
+        metaText,
+        offlineBadge
+      ),
+      el("div", { class: "home-briefing-actions" },
+        refreshBtn,
+        moreBtn
+      )
+    ),
+    stage
+  );
+  root.appendChild(section);
+
+  let unsubWindvane = null;
+  let layoutObserver = null;
+  let layoutRaf = 0;
+  function cleanupSub() {
+    if (unsubWindvane) {
+      unsubWindvane();
+      unsubWindvane = null;
+    }
+  }
+  function cleanupLayoutObserver() {
+    if (layoutRaf) {
+      cancelAnimationFrame(layoutRaf);
+      layoutRaf = 0;
+    }
+    if (layoutObserver) {
+      layoutObserver.disconnect();
+      layoutObserver = null;
+    }
+  }
+
+  function renderLoadingSkeleton() {
+    cleanupLayoutObserver();
+    const skelRows = [];
+    for (let i = 0; i < WINDVANE_DEFAULT_VISIBLE; i++) {
+      skelRows.push(el("div", { class: "home-briefing-skel-row" },
+        el("span", { class: "home-briefing-skel-bar is-num" }),
+        el("span", { class: "home-briefing-skel-bar is-row" })
+      ));
+    }
+    stage.replaceChildren(el("div", { class: "home-briefing-body is-skeleton" },
+      el("div", { class: "home-briefing-lead is-skeleton" },
+        el("span", { class: "home-briefing-skel-bar is-kicker" }),
+        el("span", { class: "home-briefing-skel-bar is-lead-title" }),
+        el("span", { class: "home-briefing-skel-bar" }),
+        el("span", { class: "home-briefing-skel-bar" }),
+        el("span", { class: "home-briefing-skel-bar is-short" })
+      ),
+      el("div", { class: "home-briefing-index" }, ...skelRows)
+    ));
+  }
+
+  function renderBriefing(feed) {
+    currentFeed = feed;
+    cleanupSub();
+    cleanupLayoutObserver();
+    clear(stage);
+
+    const hasDate = Boolean(feed?.issueDate);
+    dateBadge.hidden = !hasDate;
+    dateBadge.textContent = feed?.issueDate || "";
+
+    const hasMeta = Boolean(feed?.issueMeta);
+    metaText.hidden = !hasMeta;
+    metaText.textContent = feed?.issueMeta || "";
+
+    offlineBadge.hidden = !feed?.offline;
+
+    let digest = feed?.digest || null;
+    let columns = Array.isArray(feed?.columns) ? feed.columns.slice() : [];
+    if (!digest && !columns.length && Array.isArray(feed?.items) && feed.items.length) {
+      columns = feed.items.slice();
+    }
+
+    if (!digest && !columns.length) {
+      stage.appendChild(el("div", { class: "home-briefing-empty muted" },
+        el("span", null, feed?.offline ? "暂时无法连接论坛，请检查网络或稍后重试。" : "风向标板块暂无帖子。"),
+        el("button", { type: "button", class: "btn btn-sm", onClick: () => void load({ swr: false, refresh: true }) }, "重试")
+      ));
+      return;
+    }
+
+    // If today has no separate master digest, promote the first column as the lead feature.
+    let leadItem = digest;
+    let listItems = columns;
+    if (!leadItem && listItems.length > 0) {
+      leadItem = listItems[0];
+      listItems = listItems.slice(1);
+    }
+
+    const rawLeadText = leadItem.leadSummary || leadItem.summary || "";
+    const splitLead = leadItem.isDigest ? splitLeadSnippet(rawLeadText) : { headline: "", body: rawLeadText };
+    const leadTitle = leadItem.isDigest
+      ? (splitLead.headline || "今日风向速览")
+      : (leadItem.cleanTitle || leadItem.title || "今日头条");
+    const leadBody = splitLead.body || rawLeadText;
+    const leadKicker = leadItem.isDigest ? "今日总览" : `头条 ${leadItem.columnNo || "01"}`;
+    const leadCta = leadItem.isDigest ? "阅读今日总览 ↗" : "阅读全文 ↗";
+
+    const openLead = (event) => {
+      event.preventDefault();
+      openWebsite(leadItem.href);
+    };
+
+    const leadMain = el("a", {
+      class: "home-briefing-lead-main",
+      href: leadItem.href,
+      title: leadItem.title || leadTitle,
+      onClick: openLead,
+    },
+      el("div", { class: "home-briefing-lead-top" },
+        el("span", { class: "home-briefing-kicker" }, leadKicker),
+        leadItem.createdAt ? el("span", { class: "home-briefing-time" }, leadItem.createdAt) : null
+      ),
+      el("h2", { class: "home-briefing-lead-title" }, leadTitle),
+      leadBody ? el("p", { class: "home-briefing-lead-text" }, leadBody) : null
+    );
+
+    // Build adaptive highlight excerpts from today's columns so the left column
+    // dynamically scales text density to match the right column height & viewport width.
+    const highlightCandidates = listItems
+      .filter((col) => (col.summary || col.subtitle || "").trim().length > 0)
+      .slice(0, 12);
+    const hlItems = highlightCandidates.map((col, idx) => {
+      const desc = (col.summary || col.subtitle || "").trim();
+      const colTitle = col.cleanTitle || col.title || "";
+      return el("a", {
+        class: "home-briefing-hl-item",
+        href: col.href,
+        title: col.title || colTitle,
+        onClick: (event) => {
+          event.preventDefault();
+          openWebsite(col.href);
+        },
+      },
+        el("div", { class: "home-briefing-hl-head" },
+          el("span", { class: "home-briefing-hl-no" }, col.columnNo || String(idx + 1).padStart(2, "0")),
+          el("span", { class: "home-briefing-hl-title" }, colTitle)
+        ),
+        desc ? el("p", { class: "home-briefing-hl-desc" }, desc) : null
+      );
+    });
+    const hlLabel = el("div", { class: "home-briefing-hl-label" }, "本期要点摘录");
+    const hlWrap = hlItems.length
+      ? el("div", { class: "home-briefing-highlights", hidden: true }, hlLabel, ...hlItems)
+      : null;
+
+    const statsParts = Array.isArray(feed?.issueStats) ? feed.issueStats.filter(Boolean).slice(0, 3) : [];
+    const authorMeta = [leadItem.author || "手绘风社区", ...statsParts].join(" · ");
+    const leadFoot = el("div", { class: "home-briefing-lead-foot" },
+      el("span", { class: "home-briefing-lead-author muted", title: authorMeta }, authorMeta),
+      el("a", { class: "home-briefing-lead-cta", href: leadItem.href, onClick: openLead }, leadCta)
+    );
+
+    const leadPane = el("div", { class: "home-briefing-lead" }, leadMain, hlWrap, leadFoot);
+
+    if (!listItems.length) {
+      stage.appendChild(el("div", { class: "home-briefing-body is-single" }, leadPane));
+      return;
+    }
+
+    const visibleItems = expanded ? listItems : listItems.slice(0, WINDVANE_DEFAULT_VISIBLE);
+    const hiddenCount = Math.max(0, listItems.length - WINDVANE_DEFAULT_VISIBLE);
+
+    const listEl = el("div", { class: "home-briefing-list" },
+      ...visibleItems.map((item, i) => windvaneRow(item, i))
+    );
+
+    let toggleBar = null;
+    if (hiddenCount > 0) {
+      toggleBar = el("div", { class: "home-briefing-more-bar" },
+        el("button", {
+          type: "button",
+          class: "home-briefing-more-btn",
+          "aria-expanded": expanded ? "true" : "false",
+          onClick: () => {
+            expanded = !expanded;
+            renderBriefing(currentFeed);
+          },
+        }, expanded ? `收起其余 ${hiddenCount} 篇 ▴` : `展开今日其余 ${hiddenCount} 篇 ▾`)
+      );
+    }
+
+    const indexPane = el("div", { class: "home-briefing-index" }, listEl, toggleBar);
+    const bodyEl = el("div", { class: "home-briefing-body" }, leadPane, indexPane);
+    stage.appendChild(bodyEl);
+
+    if (hlWrap && hlItems.length) {
+      const fitHighlights = () => {
+        layoutRaf = 0;
+        if (!bodyEl.isConnected) {
+          cleanupLayoutObserver();
+          return;
+        }
+        const cols = getComputedStyle(bodyEl).gridTemplateColumns.trim().split(/\s+/).filter(Boolean);
+        const isSplit = cols.length >= 2;
+        hlWrap.classList.remove("is-roomy");
+
+        if (!isSplit) {
+          // Stacked single-column layout: keep compact (no extra highlights needed when list is right below).
+          hlWrap.hidden = true;
+          return;
+        }
+
+        // True natural height of the right column (independent of left pane so ResizeObserver never loops).
+        const rightNaturalH = listEl.offsetHeight + (toggleBar ? toggleBar.offsetHeight : 0);
+        const leadStyle = getComputedStyle(leadPane);
+        const padV = (parseFloat(leadStyle.paddingTop) || 0) + (parseFloat(leadStyle.paddingBottom) || 0);
+        const fixedH = leadMain.offsetHeight + leadFoot.offsetHeight + padV + 22;
+        const availH = rightNaturalH - fixedH;
+
+        if (availH < 64) {
+          hlWrap.hidden = true;
+          return;
+        }
+
+        hlWrap.hidden = false;
+        hlItems.forEach((node) => { node.hidden = false; });
+
+        const labelH = hlLabel.offsetHeight + 8;
+        let usedH = labelH;
+        let shown = 0;
+        for (let i = 0; i < hlItems.length; i++) {
+          const itemH = hlItems[i].offsetHeight + (shown > 0 ? 8 : 0);
+          if (usedH + itemH <= availH + 4) {
+            usedH += itemH;
+            shown++;
+          } else {
+            for (let j = i; j < hlItems.length; j++) {
+              hlItems[j].hidden = true;
+            }
+            break;
+          }
+        }
+        if (shown === 0) {
+          hlWrap.hidden = true;
+          return;
+        }
+        // If only 1–2 highlights fit and significant vertical slack remains, relax clamp from 2 to 3 lines.
+        if (availH - usedH >= 36) {
+          hlWrap.classList.add("is-roomy");
+          let roomyUsed = labelH;
+          for (let i = 0; i < shown; i++) {
+            roomyUsed += hlItems[i].offsetHeight + (i > 0 ? 8 : 0);
+          }
+          if (roomyUsed > availH + 6) {
+            hlWrap.classList.remove("is-roomy");
+          }
+        }
+      };
+
+      const scheduleFit = () => {
+        if (layoutRaf) return;
+        layoutRaf = requestAnimationFrame(fitHighlights);
+      };
+      scheduleFit();
+
+      if (typeof ResizeObserver !== "undefined") {
+        layoutObserver = new ResizeObserver(scheduleFit);
+        layoutObserver.observe(bodyEl);
+        layoutObserver.observe(listEl);
+      }
+    }
+  }
+
+  async function load({ swr = true, refresh = false } = {}) {
+    if (!stage.childElementCount) renderLoadingSkeleton();
+    refreshBtn.disabled = true;
+    try {
+      const q = refresh ? "?refresh=1" : (swr ? "?swr=1" : "");
+      const feed = await api("GET", `/api/site/windvane${q}`);
+      if (!stage.isConnected) return;
+      siteBase = feed.siteBase || siteBase;
+      if (feed.boardHref) boardHref = feed.boardHref;
+      renderBriefing(feed);
+      if (feed.stale) {
+        unsubWindvane = onEvent((msg) => {
+          if (!stage.isConnected) {
+            cleanupSub();
+            return;
+          }
+          if (msg?.type === "windvane_updated" && (window.scrollY || 0) < 220) {
+            cleanupSub();
+            void load({ swr: false });
+          }
+        });
+      }
+    } catch {
+      if (!stage.isConnected) return;
+      clear(stage);
+      stage.appendChild(el("div", { class: "home-briefing-empty muted" },
+        el("span", null, "暂时无法加载每日风向标。"),
+        el("button", { type: "button", class: "btn btn-sm", onClick: () => void load({ swr: false, refresh: true }) }, "重试")
+      ));
+    } finally {
+      if (refreshBtn.isConnected) refreshBtn.disabled = false;
+    }
+  }
+
+  void load();
+}
+
+export async function renderHome(container, ctx) {
+  const root = el("div");
+  container.replaceChildren(root);
+  const [worksRes, settRes] = await Promise.all([
+    api("GET", "/api/works?limit=6&hasImages=1").catch(() => ({ items: [] })),
+    api("GET", "/api/settings").catch(() => ({ settings: {} })),
+  ]);
+
+  const sizeSwitcher = createCardSizeSwitcher({
+    storageKey: "handraw_home_size",
+    host: root,
+  });
+
+  mountWindvane(root, settRes.settings?.siteBase);
+
+  // Recent works (only completed works with real images, #80)
+  const recentWorks = (worksRes.items || []).filter((run) => (run.images || []).some((i) => i.status === "done" && i.path));
+
+  // Interactive 3-step activation guide for first-time / zero-work creators (#376)
+  if (!settRes.settings?.onboarded && recentWorks.length === 0) {
+    const signedIn = isLoggedIn();
+    const guide = el("section", { class: "card home-onboard-card" },
+      el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+        el("strong", null, "✨ 30 秒出第一张手绘图：先看到，再花钱"),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm",
+          onClick: async () => {
+            await api("PATCH", "/api/settings", { onboarded: true }, { skipAuthGate: true }).catch(() => {});
+            guide.remove();
+          },
+        }, "收起引导")
+      ),
+      el("div", { class: "home-onboard-steps" },
+        el("button", {
+          type: "button",
+          class: "home-onboard-step",
+          onClick: () => ctx.go("atlas"),
+        },
+          el("span", { class: "home-onboard-num" }, "1"),
+          el("div", { class: "col", style: { gap: "1px", textAlign: "left" } },
+            el("strong", null, "挑一个手绘画风"),
+            el("span", { class: "muted" }, "370+ 官方画风本地秒翻，先看示例再选")
+          )
+        ),
+        el("button", {
+          type: "button",
+          class: "home-onboard-step",
+          onClick: () => ctx.go("create", { ratio: "3:4", theme: "新手在家做手冲咖啡不翻车的黄金参数与避坑指南" }),
+        },
+          el("span", { class: "home-onboard-num" }, "2"),
+          el("div", { class: "col", style: { gap: "1px", textAlign: "left" } },
+            el("strong", null, "打开生图工作台试填主题"),
+            el("span", { class: "muted" }, "支持单图或一次规划小红书多张卡片")
+          )
+        ),
+        el("button", {
+          type: "button",
+          class: "home-onboard-step is-highlight",
+          onClick: async () => {
+            if (!isLoggedIn()) {
+              const ok = await openAuthPromptModal({ mode: "welcome", allowByok: true });
+              if (!ok) return;
+            }
+            ctx.go("create", { ratio: "2.35:1", theme: "深夜亮着暖灯的街角独立书店，橘猫趴在木质窗台打盹，公众号横版手绘封面" });
+          },
+        },
+          el("span", { class: "home-onboard-num" }, "3"),
+          el("div", { class: "col", style: { gap: "1px", textAlign: "left" } },
+            el("strong", null, signedIn ? "用免费额度生成首图 →" : "免费注册/登录领额度出图 →"),
+            el("span", { class: "muted" }, "成品默认保存在本机电脑，主动发布才公开")
+          )
+        )
+      )
+    );
+    root.appendChild(guide);
+  }
+  const secRecent = el("section", { style: { marginBottom: "22px" } },
+    el("div", { class: "page-head" },
+      el("h2", { style: { margin: 0, fontSize: "16px" } }, "最近创作"),
+      el("div", { class: "row" },
+        sizeSwitcher.el,
+        el("button", { type: "button", class: "btn btn-sm", onClick: () => ctx.go("create") }, "生图工作台"),
+        el("button", { type: "button", class: "btn btn-sm", onClick: () => ctx.go("article") }, "文章配图"),
+        el("button", { type: "button", class: "btn btn-sm", onClick: () => ctx.go("canvas") }, "自由画布"),
+        el("button", { type: "button", class: "btn btn-sm", onClick: () => ctx.go("works") }, "全部作品 →")
+      )
+    )
+  );
+  if (recentWorks.length === 0) {
+    secRecent.appendChild(el("div", { class: "card muted" }, "还没有本地生图记录。点击「生图工作台」或「风格画廊」挑选一种画风开始第一张创作吧。"));
+  } else {
+    const grid = masonry();
+    recentWorks.forEach((run) => {
+      const doneImgs = (run.images || []).filter((i) => i.status === "done" && i.path);
+      const im = doneImgs[0];
+      const primarySrc = im.thumb ? localImg(im.thumb, 480) : localImg(im.path, 480);
+      const fallbackSrc = im.thumb && im.path && im.thumb !== im.path ? localImg(im.path, 480) : "";
+      let triedFallback = false;
+      const thumbImg = el("img", {
+        class: "style-thumb",
+        src: primarySrc,
+        alt: run.title,
+        loading: "lazy",
+        "data-local-fallback": "1",
+      });
+      thumbImg.addEventListener("error", () => {
+        if (!triedFallback && fallbackSrc) {
+          triedFallback = true;
+          thumbImg.src = fallbackSrc;
+          return;
+        }
+        const ph = el("div", {
+          class: "style-thumb muted",
+          style: { display: "grid", placeItems: "center", fontSize: "12px", background: "var(--surface-2)" },
+        }, "本地原图已移动或删除");
+        thumbImg.replaceWith(ph);
+      });
+      grid.appendChild(el("div", { class: "style-card", onClick: () => ctx.go("works", { openRun: run.id }) },
+        thumbImg,
+        el("div", { class: "style-body" },
+          el("div", { class: "style-name" }, run.title || "未命名作品"),
+          el("div", { class: "muted" }, `${run.modelLabel || run.model} · ${doneImgs.length} 张`)
+        )
+      ));
+    });
+    secRecent.appendChild(grid);
+  }
+  root.appendChild(secRecent);
+
+  if (!root.isConnected) return;
+  mountDiscovery(root, settRes.settings?.siteBase, ctx);
+  await mountSlotPanels(root, "home", { view: "home" });
+}

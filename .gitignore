@@ -9,7 +9,20 @@ dist/
 *.pem
 *.key
 *cookie*
-*secret*
+*.secret
+*.secrets
+*secret*.json
+*secret*.yml
+*secret*.yaml
+*secret*.txt
+.local/
+需求.md
+extensions/*/defaults.json
+
+# Binaries & archives
+*.exe
+*.dmg
+*.zip
 
 # OS & Python cache
 .DS_Store

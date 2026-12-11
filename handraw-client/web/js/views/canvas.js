@@ -1,0 +1,6766 @@
+import { api, bindLocalImgFallback, bindRemoteImgRetry, clear, cloneData, closeModal, copyText, el, hasOwn, localImg, money, onEvent, packImg, showModal, toast } from "../api.js";
+import { openMediaLightbox, revealWorkPath } from "../lightbox.js";
+import {
+  findLockedPaidAssets,
+  maybeHandleAssetLockedError,
+  maybeHandleInsufficientCashError,
+  openBatchUnlockModal,
+  preflightGeneratePermissions,
+} from "../economy.js";
+import { createTextModelPicker, openSharedSkillPickerModal } from "../skills-ui.js";
+import { XHS_BATCH_NODE_ENTRIES, createXhsBatchController, normalizeXhsBatchNode } from "./canvas-xhs-batch.js";
+import { NOVEL_PROMO_NODE_ENTRIES, createNovelPromoController, normalizeNovelPromoNode } from "./canvas-novel-promo.js";
+import { createCanvasArchitectController } from "./canvas-architect.js";
+import { buildGroupedModelSelect } from "./create.js";
+import {
+  MAX_REF_IMAGES,
+  bindPageImagePaste,
+  importTempReferenceFile,
+  openReferencePickerModal,
+} from "./ref-picker.js";
+import {
+  DEFAULT_MOODS,
+  RATIOS,
+  WHITESPACE_OPTIONS,
+  field,
+  isComicStoryboardLayout,
+  isLogoLayout,
+  openResourceDialog,
+  randomFreeStyleCode,
+  randomFreeStyleCodes,
+  readModelPref,
+  resourceId,
+  resourceName,
+  studioMount,
+  writeModelPref,
+} from "./studio-controls.js";
+
+const REF_ROLES = [
+  "角色长相",
+  "构图姿势",
+  "画风质感",
+  "服装道具",
+  "场景氛围",
+  "垫图重绘",
+  "自定义",
+];
+
+const RESOLUTIONS = ["1k", "2k", "4k"];
+
+const CANVAS_PLACEHOLDER_TITLES = new Set([
+  "",
+  "未命名画布",
+  "参数组合画布",
+  "画布",
+  "新建画布",
+  "未命名",
+  "未命名作品",
+  "未命名系列图",
+  "画布作品",
+  "画布生成",
+  "画布生成结果",
+  "系列图",
+  "系列创作",
+  "手绘视觉主题展示",
+  "基于所附参考图的手绘创作",
+  "基于参考图的手绘创作",
+]);
+
+const RE_CANVAS_TITLE_LEAD = /^(?:(?:封面|主图|首图|标题|主题|痛点场景|核心干货\s*\d*|收尾总结|配图\s*\d*|分镜\s*\d*)\s*[：:\-—｜|]\s*|第\s*\d+\s*[张页图幅节章]\s*[：:\-—·、\s]\s*|(?:图|页|[Pp]|[Ss]lide)\s*\d+\s*[：:\-—·、.]\s*|\d+\s*[.、)）]\s*)/;
+const RE_CANVAS_TITLE_HELPER = /\s*[（(][^（）()]{0,16}(?:视觉冲击|主图|封面图?|配图|竖版|横版|构图|手绘风)[^（）()]{0,12}[）)]\s*$/;
+
+function stripCanvasComboSuffix(raw) {
+  return String(raw || "").trim().replace(/(?:\s*·\s*组合|\s*-\s*组合)+$/, "").trim();
+}
+
+function isPlaceholderCanvasTitle(raw) {
+  const s = stripCanvasComboSuffix(raw);
+  if (CANVAS_PLACEHOLDER_TITLES.has(s)) return true;
+  if (
+    s.startsWith("小说推文工坊")
+    || s.startsWith("小红书批量内容工厂")
+    || s.startsWith("一题多风格")
+    || s.startsWith("品牌多图对比")
+    || s.startsWith("社媒图文矩阵")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function cleanCanvasTitleCandidate(raw, maxLen = 28) {
+  const firstLine = String(raw || "").replace(/\r\n?/g, "\n").split("\n").map((s) => s.trim()).find(Boolean) || "";
+  if (!firstLine) return "";
+  let line = firstLine;
+  for (let i = 0; i < 2; i++) {
+    const next = line.replace(RE_CANVAS_TITLE_LEAD, "").trim();
+    if (!next || next === line) break;
+    line = next;
+  }
+  const stripped = line.replace(RE_CANVAS_TITLE_HELPER, "").trim();
+  if ([...stripped].length >= 4) line = stripped;
+  line = line.replace(/^[「『《“"']+|[」』》”"']+$/g, "").replace(/\s+/g, " ").trim();
+  if (isPlaceholderCanvasTitle(line)) return "";
+  const chars = [...line];
+  if (chars.length > maxLen) {
+    let cut = maxLen;
+    for (let i = 8; i < maxLen && i < chars.length; i++) {
+      if ("。！？；｜|—".includes(chars[i])) {
+        cut = i;
+        break;
+      }
+    }
+    line = chars.slice(0, cut).join("").replace(/[，、：:；;—\-\s]+$/, "");
+  }
+  return isPlaceholderCanvasTitle(line) ? "" : line;
+}
+
+function canvasItemsPromptSig(items) {
+  return (items || [])
+    .slice(0, 8)
+    .map((it) => `${String(it?.theme || "").trim()}\u0000${String(it?.text || "").trim()}`)
+    .join("\u0001");
+}
+
+function deriveCanvasRunTitle(stateName, items, copyNodes = [], fallbackPrompt = "") {
+  const explicit = stripCanvasComboSuffix(stateName);
+  if (!isPlaceholderCanvasTitle(explicit)) return [...explicit].slice(0, 40).join("");
+  for (const cn of copyNodes || []) {
+    const t = cleanCanvasTitleCandidate(cn?.result?.activeTitle || cn?.result?.titles?.[0] || "", 28);
+    if (t) return t;
+  }
+  for (const it of items || []) {
+    const t = cleanCanvasTitleCandidate(it?.theme, 28) || cleanCanvasTitleCandidate(it?.text, 28);
+    if (t) return t;
+  }
+  const fromPrompt = cleanCanvasTitleCandidate(fallbackPrompt, 24);
+  if (fromPrompt) return fromPrompt;
+  for (const it of items || []) {
+    for (const rs of it?.refSpecs || []) {
+      const t = cleanCanvasTitleCandidate(rs?.note || rs?.label, 24);
+      if (t) return t;
+    }
+  }
+  return "";
+}
+
+const COPY_PLATFORMS = [
+  { id: "xiaohongshu", label: "📕 小红书", defaultTitle: "小红书文案" },
+  { id: "wechat", label: "💚 公众号", defaultTitle: "公众号文案" },
+  { id: "douyin", label: "🎵 抖音", defaultTitle: "抖音文案" },
+  { id: "moments", label: "💬 朋友圈", defaultTitle: "朋友圈文案" },
+];
+
+const COPY_TONES = ["干货种草", "真实体验", "痛点反常识", "温暖治愈"];
+
+const AI_STARTER_CHIPS = [
+  {
+    title: "📕 小红书图文（配图 + 文案同步出）",
+    desc: "自动拆解 6 页分镜主题，并同时连好批量出图与小红书文案节点",
+    prompt: "帮我做一个小红书干货图文工作流：主题是「手冲咖啡新手 5 大避坑指南」，拆成 6 页 3:4 竖版手绘配图，同时连一个小红书文案生成节点，配图和爆款文案一起出。",
+  },
+  {
+    title: "🧑‍🎨 固定角色多场景连载",
+    desc: "挂载角色参考图锁定五官发型，批量铺开 4 个连续日常场景",
+    prompt: "帮我搭建一个角色连载工作流：放一个「主角参考图」节点保持角色长相一致，连接 4 个春夏秋冬不同场景主题，使用同一手绘画风批量出图。",
+  },
+  {
+    title: "🎨 多画风横评对比矩阵",
+    desc: "用同一组主题交叉测试 3 种手绘画风，快速挑出最出片的视觉方案",
+    prompt: "帮我搭建一个画风横评工作流：2 个核心视觉主题交叉对比 3 种不同风格的手绘画风，1:1 构图，方便挑出最合适的系列画风。",
+  },
+  {
+    title: "🧩 多参考图元素融合",
+    desc: "分别挂载人物参考图 + 构图参考图，再与参数节点汇入统一出图",
+    prompt: "帮我搭建一个多参考图融合工作流：放 2 个参考图节点（一个定角色长相，一个定构图姿势），和主题画风参数一起连入批量出图节点。",
+  },
+];
+
+const PARAM_LABELS = {
+  prompt: "主题",
+  text: "画面文字",
+  refs: "参考图",
+  style1: "画风方案",
+  layout: "图型",
+  ratio: "比例",
+  colors: "配色",
+  tones: "影调",
+  moods: "氛围",
+  whitespace: "留白",
+  mode: "创作模式",
+};
+
+const NODE_MENU_ENTRIES = [
+  ...NOVEL_PROMO_NODE_ENTRIES,
+  ...XHS_BATCH_NODE_ENTRIES,
+  { type: "reference", name: "🖼️ 参考图", group: "生成流程", detail: "添加 1~6 张参考图并说明每张图的作用（角色/姿势/画风等）", out: true },
+  { type: "parameters", name: "🎛️ 出图参数", group: "生成流程", detail: "在一张卡里编辑主题、画面文字、参考图、画风、图型和比例", out: true },
+  { type: "output", name: "🚀 批量出图", group: "生成流程", detail: "接收参数与参考图，设置模型、分辨率与每组张数", in: true },
+  { type: "copy", name: "📝 文案生成", group: "生成流程", detail: "读取上游分镜主题与参考元素，同步生成小红书/公众号/抖音/朋友圈标题、正文与标签", in: true },
+  { type: "post", name: "📕 笔记", group: "生成流程", detail: "汇聚出图结果与文案，组成可手机预览、导出的图文笔记（不调用模型、不花钱）", in: true },
+  { type: "combine", name: "🔀 参数组合", group: "高级节点", detail: "把多条连线的参考图与参数合成出图方案", in: true, out: true },
+  ...Object.entries(PARAM_LABELS).filter(([k]) => k !== "refs").map(([parameter, name]) => ({
+    type: "parameter",
+    parameter,
+    name,
+    group: "单项参数",
+    detail: `添加独立的「${name}」候选节点`,
+    out: true,
+  })),
+];
+
+function uid(prefix = "n") {
+  return prefix + "_" + Math.random().toString(36).slice(2, 8);
+}
+
+const PC_ICON_PATHS = {
+  folder: '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h3.1l1.5 1.6h6.4A1.5 1.5 0 0 1 17 8.1v6.4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5z"/>',
+  canvasNew: '<rect x="3.2" y="3.2" width="13.6" height="13.6" rx="3"/><path d="M10 6.8v6.4M6.8 10h6.4"/>',
+  chevronDown: '<path d="m5.5 8 4.5 4.5L14.5 8"/>',
+  plus: '<path d="M10 4.2v11.6M4.2 10h11.6"/>',
+  minus: '<path d="M4.5 10h11"/>',
+  sparkles: '<path d="M10 3.2 11.4 7.6 15.8 9 11.4 10.4 10 14.8 8.6 10.4 4.2 9 8.6 7.6z"/><path d="M15.5 3.2v2.4M14.3 4.4h2.4"/>',
+  panelRight: '<rect x="3" y="4" width="14" height="12" rx="2"/><path d="M12.2 4v12"/>',
+  play: '<path d="M7 5.2 15.2 10 7 14.8z" fill="currentColor" stroke="none"/>',
+  undo: '<path d="M6.5 6.8H12a3.8 3.8 0 0 1 0 7.6H8.2"/><path d="m8.8 4.3-2.6 2.5 2.6 2.5"/>',
+  redo: '<path d="M13.5 6.8H8a3.8 3.8 0 0 0 0 7.6h3.8"/><path d="m11.2 4.3 2.6 2.5-2.6 2.5"/>',
+  fit: '<path d="M3.8 7.2V4.8a1 1 0 0 1 1-1h2.4M16.2 7.2V4.8a1 1 0 0 0-1-1h-2.4M3.8 12.8v2.4a1 1 0 0 0 1 1h2.4M16.2 12.8v2.4a1 1 0 0 1-1 1h-2.4"/>',
+  layout: '<rect x="3.2" y="4" width="5.2" height="4.8" rx="1.2"/><rect x="11.6" y="4" width="5.2" height="4.8" rx="1.2"/><rect x="11.6" y="11.2" width="5.2" height="4.8" rx="1.2"/><path d="M8.4 6.4h3.2M9.8 6.4v7.2h1.8"/>',
+  help: '<circle cx="10" cy="10" r="7.2"/><path d="M8 7.8a2.1 2.1 0 0 1 4 .7c0 1.4-2 1.6-2 2.8"/><circle cx="10" cy="14" r=".7" fill="currentColor" stroke="none"/>',
+  folderOpen: '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h3l1.4 1.6h5.6a1.5 1.5 0 0 1 1.5 1.5v1H4.8L3 14.5z"/><path d="M4.8 9.1h12.2l-1.5 5.4a1.2 1.2 0 0 1-1.2.9H3.8a.8.8 0 0 1-.8-1z"/>',
+  trash: '<path d="M4.5 6h11M8 6V4.4a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1V6M6.2 6l.6 9.2a1.2 1.2 0 0 0 1.2 1.1h4a1.2 1.2 0 0 0 1.2-1.1L13.8 6"/>',
+  check: '<path d="m4.5 10.2 3.5 3.6 7.5-7.6"/>',
+  close: '<path d="m5.5 5.5 9 9M14.5 5.5l-9 9"/>',
+  save: '<path d="M4.5 3.5h8.6l3.4 3.4v8.6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z"/><path d="M6.8 3.5v4.2h5.8V3.5"/><path d="M6.5 16.5v-5h7v5"/>',
+  image: '<rect x="3.2" y="4" width="13.6" height="12" rx="2"/><circle cx="7.4" cy="8.2" r="1.2"/><path d="m4.5 14.5 3.6-3.6 2.6 2.5 2.1-2.1 2.7 3.2"/>',
+};
+
+function pcIcon(name, size = 14) {
+  const wrap = document.createElement("span");
+  wrap.className = "pc-ico";
+  wrap.setAttribute("aria-hidden", "true");
+  wrap.innerHTML = `<svg viewBox="0 0 20 20" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${PC_ICON_PATHS[name] || ""}</svg>`;
+  return wrap;
+}
+
+function normalizeRefItem(raw, fallbackRole = "", fallbackNote = "") {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const p = raw.trim();
+    if (!p) return null;
+    return {
+      path: p,
+      label: p.split(/[\\/]/).pop() || "参考图",
+      role: fallbackRole || "",
+      note: fallbackNote || "",
+      source: "upload",
+    };
+  }
+  const p = String(raw.path || raw.localPath || "").trim();
+  if (!p) return null;
+  return {
+    path: p,
+    label: String(raw.label || raw.name || p.split(/[\\/]/).pop() || "参考图"),
+    role: String(raw.role ?? fallbackRole ?? ""),
+    note: String(raw.note ?? fallbackNote ?? ""),
+    source: String(raw.source || "upload"),
+    galleryId: String(raw.galleryId || ""),
+    itemId: String(raw.itemId || ""),
+    variant: String(raw.variant || ""),
+    assetId: String(raw.assetId || ""),
+  };
+}
+
+function normalizeRefList(list, fallbackRole = "", fallbackNote = "") {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(list) ? list : []) {
+    const item = normalizeRefItem(raw, fallbackRole, fallbackNote);
+    if (!item) continue;
+    const key = item.path.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= MAX_REF_IMAGES) break;
+  }
+  return out;
+}
+
+function mergeRefLists(listA, listB) {
+  return normalizeRefList([...(Array.isArray(listA) ? listA : []), ...(Array.isArray(listB) ? listB : [])]);
+}
+
+function mergeRowPieces(base, piece) {
+  const next = { ...(base || {}), ...(piece || {}) };
+  if (Array.isArray(base?.refs) || Array.isArray(piece?.refs)) {
+    next.refs = mergeRefLists(base?.refs, piece?.refs);
+  }
+  return next;
+}
+
+function normalizeRecommendedStyles(raw, catalog) {
+  if (!Array.isArray(raw)) return [];
+  const styles = Array.isArray(catalog?.styles) ? catalog.styles : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const id = typeof item === "string"
+      ? item.trim()
+      : String(item?.id || item?.code || item?.number || item?.style || "").trim();
+    if (!id) continue;
+    const key = id.toUpperCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const obj = styles.find((s) => String(s.number || "").toUpperCase() === key);
+    const name = (typeof item === "object" && item?.name ? String(item.name).trim() : "")
+      || (obj ? resourceName(obj) : "")
+      || id;
+    const reason = typeof item === "object" && item?.reason ? String(item.reason).trim() : "";
+    out.push({
+      id: obj?.number || id,
+      name,
+      reason,
+      image: obj?.image || "",
+      locked: Boolean(typeof item === "object" && item?.locked),
+    });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+function initialCandidate(field, catalog, existingValues = []) {
+  if (field === "style1") return randomFreeStyleCode(catalog?.styles, existingValues);
+  if (field === "ratio") return "3:4";
+  if (field === "mode") return "graphic-text";
+  if (field === "whitespace") return "";
+  if (field === "refs") return [];
+  if (field === "colors" || field === "tones" || field === "moods") return [];
+  return "";
+}
+
+function randomizeTemplateStyles(graph, catalog) {
+  if (!graph || !Array.isArray(graph.nodes)) return graph;
+  for (const n of graph.nodes) {
+    if (!n) continue;
+    if (n.type === "parameters" && Array.isArray(n.fields?.style1) && n.fields.style1.length) {
+      n.fields.style1 = randomFreeStyleCodes(catalog?.styles, n.fields.style1.length);
+    } else if (n.type === "parameter" && n.parameter === "style1" && Array.isArray(n.values) && n.values.length) {
+      n.values = randomFreeStyleCodes(catalog?.styles, n.values.length);
+    } else if (n.type === "batch_runner") {
+      const targetLen = Math.max(2, Array.isArray(n.stylePool) ? n.stylePool.length : 2);
+      const pool = Array.from(new Set(randomFreeStyleCodes(catalog?.styles, targetLen)));
+      n.style1 = pool[0] || randomFreeStyleCode(catalog?.styles);
+      n.stylePool = pool.length ? pool : [n.style1];
+    } else if (n.type === "novel_director") {
+      n.style1 = randomFreeStyleCode(catalog?.styles);
+      n.styleUserPicked = false;
+    }
+  }
+  return graph;
+}
+
+function emptyOnboardingGraph() {
+  return { format: 2, nodes: [], edges: [] };
+}
+
+function blankGraph(catalog) {
+  const s1 = randomFreeStyleCode(catalog?.styles);
+  return {
+    format: 2,
+    nodes: [
+      {
+        id: "params",
+        type: "parameters",
+        mode: "cartesian",
+        x: 36,
+        y: 36,
+        fieldOrder: ["prompt", "style1", "layout", "ratio"],
+        fields: {
+          prompt: [""],
+          style1: [s1],
+          layout: [""],
+          ratio: ["3:4"],
+        },
+      },
+      {
+        id: "output",
+        type: "output",
+        mode: "cartesian",
+        repeat: 1,
+        resolution: "1k",
+        x: 500,
+        y: 120,
+      },
+    ],
+    edges: [{ id: "e_init", from: "params", to: "output" }],
+  };
+}
+
+function dedupeGraphEdges(edges) {
+  const seen = new Set();
+  const out = [];
+  for (const e of edges || []) {
+    if (!e || !e.from || !e.to || e.from === e.to) continue;
+    const key = `${e.from}->${e.to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(e);
+  }
+  return out;
+}
+
+const CANONICAL_PARAM_FIELDS = [
+  "prompt",
+  "text",
+  "refs",
+  "style1",
+  "layout",
+  "ratio",
+  "colors",
+  "tones",
+  "moods",
+  "whitespace",
+  "mode",
+];
+
+function normalizeCanvasNodeTypeAlias(rawType, node) {
+  const t = String(rawType || "").trim().toLowerCase();
+  if ([
+    "parameters", "parameter", "reference", "combine", "output", "copy", "post",
+    "persona", "topics", "batch_runner",
+    "novel_book", "novel_source", "novel_bible", "novel_director", "novel_video",
+  ].includes(t)) {
+    return { type: t, forcedParam: "" };
+  }
+  if (["ref", "image_ref", "ref_image", "screenshot", "screenshots", "asset", "assets", "material", "materials", "input_image"].includes(t)) {
+    return { type: "reference", forcedParam: "" };
+  }
+  if (["params", "param_group", "config", "prompt_group", "settings"].includes(t)) {
+    return { type: "parameters", forcedParam: "" };
+  }
+  if (["param", "single_param"].includes(t)) {
+    return { type: "parameter", forcedParam: "" };
+  }
+  if (["prompt", "prompts", "theme", "themes"].includes(t)) {
+    return node?.fields && typeof node.fields === "object"
+      ? { type: "parameters", forcedParam: "" }
+      : { type: "parameter", forcedParam: "prompt" };
+  }
+  if (["style", "styles"].includes(t)) {
+    return node?.fields && typeof node.fields === "object"
+      ? { type: "parameters", forcedParam: "" }
+      : { type: "parameter", forcedParam: "style1" };
+  }
+  if (["merge", "mixer", "join"].includes(t)) return { type: "combine", forcedParam: "" };
+  if (["generate", "image_output", "render", "image_gen", "generator", "draw"].includes(t)) return { type: "output", forcedParam: "" };
+  if (["text_copy", "caption", "copywriting", "article", "script"].includes(t)) return { type: "copy", forcedParam: "" };
+  if (["note", "xhs_post", "assemble", "publish", "card"].includes(t)) return { type: "post", forcedParam: "" };
+  return { type: "", forcedParam: "" };
+}
+
+function extractSlideStringItem(item) {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object") {
+    for (const k of ["prompt", "theme", "desc", "description", "scene", "visual", "content"]) {
+      if (typeof item[k] === "string" && item[k].trim()) {
+        const t = typeof item.title === "string" ? item.title.trim() : "";
+        return t && !item[k].includes(t) ? `${t}：${item[k].trim()}` : item[k].trim();
+      }
+    }
+    if (typeof item.title === "string" && item.title.trim()) return item.title.trim();
+  }
+  if (typeof item === "number") return String(item);
+  return "";
+}
+
+function coerceCanvasParamFieldArray(fieldName, rawVal, catalog) {
+  if (fieldName === "refs") {
+    if (!Array.isArray(rawVal) || !rawVal.length) return [[]];
+    if (rawVal.every((x) => Array.isArray(x))) {
+      return rawVal.map((g) => normalizeRefList(g));
+    }
+    return [normalizeRefList(rawVal)];
+  }
+  if (fieldName === "colors" || fieldName === "tones" || fieldName === "moods") {
+    if (Array.isArray(rawVal)) {
+      if (!rawVal.length) return [[]];
+      if (rawVal.every((x) => Array.isArray(x))) {
+        return rawVal.map((g) => g.map((s) => String(s || "").trim()).filter(Boolean));
+      }
+      const flat = rawVal.map((s) => String(s || "").trim()).filter(Boolean);
+      return [flat];
+    }
+    if (typeof rawVal === "string" && rawVal.trim()) return [[rawVal.trim()]];
+    return [[]];
+  }
+  if (fieldName === "style1") {
+    const normalizeOneStyle = (it) => {
+      if (typeof it === "string") return it.trim();
+      if (it && typeof it === "object") {
+        const s1 = String(it.style1 || it.id || it.style || it.code || "").trim();
+        const s2 = String(it.style2 || "").trim();
+        if (!s1) return "";
+        return s2 ? { style1: s1, style2: s2 } : s1;
+      }
+      return "";
+    };
+    const arr = Array.isArray(rawVal)
+      ? rawVal.map(normalizeOneStyle).filter(Boolean)
+      : [normalizeOneStyle(rawVal)].filter(Boolean);
+    return arr.length ? arr : [randomFreeStyleCode(catalog?.styles)];
+  }
+  const rawArr = Array.isArray(rawVal) ? rawVal : (rawVal != null && rawVal !== "" ? [rawVal] : []);
+  const strArr = rawArr.map(extractSlideStringItem);
+  if (fieldName === "prompt") {
+    const nonEmpty = strArr.map((s) => s.trim()).filter(Boolean);
+    return nonEmpty.length ? nonEmpty : [strArr[0] || ""];
+  }
+  if (fieldName === "ratio") {
+    const clean = strArr.map((s) => s.trim()).filter(Boolean);
+    return clean.length ? clean : ["3:4"];
+  }
+  if (fieldName === "mode") {
+    const clean = strArr
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s === "graphic-text" || s === "pure-image" || s === "poster");
+    return clean.length ? clean : ["graphic-text"];
+  }
+  if (fieldName === "layout") {
+    return strArr.length ? strArr.map((s) => s.trim()) : [""];
+  }
+  const clean = strArr.map((s) => s.trim());
+  return clean.length ? clean : [initialCandidate(fieldName, catalog)];
+}
+
+function normalizeParametersNode(n, catalog) {
+  const out = { ...n, type: "parameters" };
+  let rescuedGenMode = "";
+  const rawNodeMode = String(out.mode || "").trim().toLowerCase();
+  if (rawNodeMode === "zip") {
+    out.mode = "zip";
+  } else {
+    if (rawNodeMode === "graphic-text" || rawNodeMode === "pure-image" || rawNodeMode === "poster") {
+      rescuedGenMode = rawNodeMode;
+    }
+    out.mode = "cartesian";
+  }
+
+  const rawFields = (out.fields && typeof out.fields === "object" && !Array.isArray(out.fields))
+    ? { ...out.fields }
+    : ((out.data && typeof out.data === "object" && !Array.isArray(out.data)) ? { ...out.data } : {});
+
+  const keyAliases = {
+    prompts: "prompt",
+    scenes: "prompt",
+    themes: "prompt",
+    description: "prompt",
+    items: "prompt",
+    texts: "text",
+    caption: "text",
+    style: "style1",
+    styles: "style1",
+    layouts: "layout",
+    aspectRatio: "ratio",
+    aspect_ratio: "ratio",
+    color: "colors",
+    tone: "tones",
+    mood: "moods",
+  };
+  for (const [srcK, dstK] of Object.entries({
+    prompt: "prompt", text: "text", style1: "style1", layout: "layout", ratio: "ratio",
+    colors: "colors", tones: "tones", moods: "moods", whitespace: "whitespace",
+    ...keyAliases,
+  })) {
+    if (hasOwn(out, srcK) && !hasOwn(rawFields, dstK)) {
+      rawFields[dstK] = out[srcK];
+    }
+    if (srcK !== "type" && srcK !== "id" && srcK !== "mode" && hasOwn(out, srcK)) {
+      delete out[srcK];
+    }
+  }
+  delete out.data;
+
+  for (const [alias, canonical] of Object.entries(keyAliases)) {
+    if (hasOwn(rawFields, alias)) {
+      if (!hasOwn(rawFields, canonical)) rawFields[canonical] = rawFields[alias];
+      delete rawFields[alias];
+    }
+  }
+  if (rescuedGenMode && !hasOwn(rawFields, "mode")) {
+    rawFields.mode = [rescuedGenMode];
+  }
+
+  const cleanFields = {};
+  for (const fk of CANONICAL_PARAM_FIELDS) {
+    if (hasOwn(rawFields, fk) && rawFields[fk] !== undefined && rawFields[fk] !== null) {
+      cleanFields[fk] = coerceCanvasParamFieldArray(fk, rawFields[fk], catalog);
+    }
+  }
+  if (!hasOwn(cleanFields, "prompt")) cleanFields.prompt = [""];
+  if (!hasOwn(cleanFields, "style1")) cleanFields.style1 = [randomFreeStyleCode(catalog?.styles)];
+  if (!hasOwn(cleanFields, "ratio")) cleanFields.ratio = ["3:4"];
+
+  const rawOrder = Array.isArray(out.fieldOrder) ? out.fieldOrder : [];
+  const order = [];
+  const seen = new Set();
+  for (const rawKey of rawOrder) {
+    const k = keyAliases[rawKey] || String(rawKey || "").trim();
+    if (hasOwn(PARAM_LABELS, k) && hasOwn(cleanFields, k) && !seen.has(k)) {
+      seen.add(k);
+      order.push(k);
+    }
+  }
+  for (const fk of CANONICAL_PARAM_FIELDS) {
+    if (hasOwn(cleanFields, fk) && !seen.has(fk)) {
+      seen.add(fk);
+      order.push(fk);
+    }
+  }
+  out.fields = cleanFields;
+  out.fieldOrder = order;
+  return out;
+}
+
+function normalizeParameterNode(n, catalog, forcedParam = "") {
+  const out = { ...n, type: "parameter" };
+  let param = String(out.parameter || forcedParam || "").trim();
+  const lower = param.toLowerCase();
+  if (lower === "style" || lower === "styles") param = "style1";
+  else if (["prompts", "theme", "themes", "scene", "scenes"].includes(lower)) param = "prompt";
+  else if (lower === "texts" || lower === "caption") param = "text";
+  else if (lower === "aspectratio" || lower === "aspect_ratio") param = "ratio";
+  if (!hasOwn(PARAM_LABELS, param) || param === "refs") param = "prompt";
+  out.parameter = param;
+
+  const rawVals = out.values !== undefined
+    ? out.values
+    : (out.value !== undefined ? out.value : out.data?.items);
+  delete out.value;
+  delete out.data;
+  out.values = coerceCanvasParamFieldArray(param, rawVals, catalog);
+  return out;
+}
+
+function isLegalV2EdgeType(fromType, toType) {
+  if (toType === "topics") return fromType === "persona";
+  if (toType === "batch_runner") return ["persona", "topics", "parameters", "parameter", "reference", "combine", "copy"].includes(fromType);
+  if (toType === "novel_book") return false;
+  if (toType === "novel_source") return fromType === "novel_book";
+  if (toType === "novel_bible") return fromType === "novel_source";
+  if (toType === "novel_director") return ["novel_source", "novel_bible", "reference", "copy", "parameters"].includes(fromType);
+  if (toType === "novel_video") return fromType === "novel_director";
+  if (toType === "post") return fromType === "output" || fromType === "copy";
+  if (toType === "combine" || toType === "output" || toType === "copy") {
+    return ["reference", "parameters", "parameter", "combine"].includes(fromType);
+  }
+  return false;
+}
+
+function repairNormalizedV2Graph(cleanNodes, rawEdges) {
+  const byId = new Map(cleanNodes.map((n) => [n.id, n]));
+  const rawPairs = [];
+  const outgoing = new Map();
+  const incoming = new Map();
+
+  for (const e of rawEdges || []) {
+    const from = String(e?.from || e?.source || "").trim();
+    const to = String(e?.to || e?.target || "").trim();
+    if (!from || !to || from === to || !byId.has(from) || !byId.has(to)) continue;
+    rawPairs.push({ id: e.id || "", from, to });
+    if (!outgoing.has(from)) outgoing.set(from, []);
+    outgoing.get(from).push(to);
+    if (!incoming.has(to)) incoming.set(to, []);
+    incoming.get(to).push(from);
+  }
+
+  const findDownstreamSinks = (startId) => {
+    const sinks = [];
+    const seen = new Set([startId]);
+    const q = [...(outgoing.get(startId) || [])];
+    while (q.length) {
+      const cur = q.shift();
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      const nt = byId.get(cur)?.type;
+      if (["combine", "output", "copy", "batch_runner", "novel_director"].includes(nt)) {
+        sinks.push(cur);
+        if (nt === "output") {
+          for (const nxt of outgoing.get(cur) || []) {
+            if (byId.get(nxt)?.type === "copy" && !seen.has(nxt)) sinks.push(nxt);
+          }
+        }
+      } else {
+        q.push(...(outgoing.get(cur) || []));
+      }
+    }
+    return sinks;
+  };
+
+  const combineIds = cleanNodes.filter((n) => n.type === "combine").map((n) => n.id);
+  const outputIds = cleanNodes.filter((n) => n.type === "output").map((n) => n.id);
+  const copyIds = cleanNodes.filter((n) => n.type === "copy").map((n) => n.id);
+  const postIds = cleanNodes.filter((n) => n.type === "post").map((n) => n.id);
+  const feederIds = cleanNodes.filter((n) => ["reference", "parameters", "parameter", "combine"].includes(n.type)).map((n) => n.id);
+
+  const expanded = [];
+  for (const p of rawPairs) {
+    const ft = byId.get(p.from)?.type;
+    const tt = byId.get(p.to)?.type;
+    if (isLegalV2EdgeType(ft, tt)) {
+      expanded.push(p);
+      continue;
+    }
+    if (["reference", "parameters", "parameter"].includes(ft) && ["parameters", "parameter", "reference"].includes(tt)) {
+      let sinks = findDownstreamSinks(p.to);
+      if (!sinks.length) sinks = combineIds.length ? combineIds : [...outputIds, ...copyIds];
+      sinks.forEach((sk) => {
+        if (sk !== p.from) expanded.push({ id: "", from: p.from, to: sk });
+      });
+      continue;
+    }
+    if (ft === "output" && tt === "copy") {
+      const ups = (incoming.get(p.from) || []).filter((u) => ["reference", "parameters", "parameter", "combine"].includes(byId.get(u)?.type));
+      (ups.length ? ups : feederIds).forEach((u) => expanded.push({ id: "", from: u, to: p.to }));
+      postIds.forEach((pid) => expanded.push({ id: "", from: p.from, to: pid }));
+      continue;
+    }
+    if (ft === "copy" && tt === "output") {
+      const ups = (incoming.get(p.from) || []).filter((u) => ["reference", "parameters", "parameter", "combine"].includes(byId.get(u)?.type));
+      (ups.length ? ups : feederIds).forEach((u) => expanded.push({ id: "", from: u, to: p.to }));
+      postIds.forEach((pid) => expanded.push({ id: "", from: p.from, to: pid }));
+    }
+  }
+
+  const seenEdge = new Set();
+  const postCopyAssigned = new Set();
+  const adj = new Map();
+  const createsCycle = (from, to) => {
+    const stack = [to];
+    const visited = new Set();
+    while (stack.length) {
+      const cur = stack.pop();
+      if (cur === from) return true;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      for (const nxt of adj.get(cur) || []) stack.push(nxt);
+    }
+    return false;
+  };
+
+  const validEdges = [];
+  for (const ep of expanded) {
+    const fn = byId.get(ep.from);
+    const tn = byId.get(ep.to);
+    if (!fn || !tn || ep.from === ep.to || !isLegalV2EdgeType(fn.type, tn.type)) continue;
+    const key = `${ep.from}->${ep.to}`;
+    if (seenEdge.has(key)) continue;
+    if (tn.type === "post" && fn.type === "copy" && postCopyAssigned.has(ep.to)) continue;
+    if (createsCycle(ep.from, ep.to)) continue;
+    seenEdge.add(key);
+    if (tn.type === "post" && fn.type === "copy") postCopyAssigned.add(ep.to);
+    if (!adj.has(ep.from)) adj.set(ep.from, []);
+    adj.get(ep.from).push(ep.to);
+    validEdges.push({ id: ep.id || uid("edge"), from: ep.from, to: ep.to });
+  }
+
+  // Repair missing or stacked-on-same-spot coordinates automatically.
+  let needsCoords = cleanNodes.some((n) => typeof n.x !== "number" || !Number.isFinite(n.x) || typeof n.y !== "number" || !Number.isFinite(n.y));
+  if (!needsCoords && cleanNodes.length > 1) {
+    for (let i = 0; i < cleanNodes.length && !needsCoords; i++) {
+      for (let j = i + 1; j < cleanNodes.length; j++) {
+        if (Math.abs(cleanNodes[i].x - cleanNodes[j].x) < 80 && Math.abs(cleanNodes[i].y - cleanNodes[j].y) < 60) {
+          needsCoords = true;
+          break;
+        }
+      }
+    }
+  }
+  if (needsCoords) {
+    layoutNodesInTopologicalColumns(cleanNodes, validEdges);
+  }
+  return validEdges;
+}
+
+export function layoutNodesInTopologicalColumns(nodes, edges) {
+  if (!Array.isArray(nodes) || !nodes.length) return;
+  const edgeList = Array.isArray(edges) ? edges : [];
+  const depth = new Map();
+  const getDepth = (id, seen = new Set()) => {
+    if (depth.has(id)) return depth.get(id);
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const inEdges = edgeList.filter((e) => e.to === id);
+    const d = inEdges.length ? Math.max(...inEdges.map((e) => getDepth(e.from, new Set(seen)) + 1)) : 0;
+    depth.set(id, d);
+    return d;
+  };
+  nodes.forEach((n) => getDepth(n.id));
+
+  let genDepth = 0;
+  nodes.forEach((n) => {
+    if (["output", "copy", "batch_runner", "novel_director"].includes(n.type)) {
+      genDepth = Math.max(genDepth, depth.get(n.id) || 0);
+    }
+  });
+  if (genDepth < 1 && nodes.length > 1) genDepth = 1;
+  nodes.forEach((n) => {
+    if (["output", "copy", "batch_runner", "novel_director"].includes(n.type)) {
+      depth.set(n.id, Math.max(depth.get(n.id) || 0, genDepth));
+    }
+  });
+  nodes.forEach((n) => {
+    if (n.type === "post" || n.type === "novel_video") {
+      depth.set(n.id, Math.max(depth.get(n.id) || 0, genDepth + 1));
+    }
+  });
+
+  const cols = new Map();
+  nodes.forEach((n) => {
+    const c = depth.get(n.id) || 0;
+    if (!cols.has(c)) cols.set(c, []);
+    cols.get(c).push(n);
+  });
+  const sortedCols = Array.from(cols.keys()).sort((a, b) => a - b);
+  let curX = 36;
+  sortedCols.forEach((c) => {
+    const colNodes = cols.get(c);
+    let colMaxW = 300;
+    let curY = colNodes.length === 1 && colNodes[0].type === "post" && c > 0 && (cols.get(c - 1)?.length || 0) > 1 ? 176 : 52;
+    colNodes.forEach((n) => {
+      const w = n.type === "parameters" ? 390
+        : (n.type === "batch_runner" || n.type === "novel_director") ? 372
+        : n.type === "novel_bible" ? 364
+        : ["topics", "copy", "novel_source", "novel_book"].includes(n.type) ? 360
+        : n.type === "reference" ? 340
+        : n.type === "persona" ? 320
+        : 300;
+      const h = ["parameters", "batch_runner", "novel_director"].includes(n.type) ? 340
+        : ["topics", "copy", "novel_source", "novel_bible"].includes(n.type) ? 300
+        : 250;
+      n.x = curX;
+      n.y = curY;
+      if (w > colMaxW) colMaxW = w;
+      curY += h + 34;
+    });
+    curX += colMaxW + 88;
+  });
+}
+
+// Convert legacy v1 canvas nodes (themes/styles/recipe/generate/export) into parameter-canvas v2 nodes cleanly
+function normalizeGraphData(raw, catalog, recipes) {
+  const nodes = Array.isArray(raw?.nodes) ? cloneData(raw.nodes) : [];
+  const edges = dedupeGraphEdges(Array.isArray(raw?.edges) ? cloneData(raw.edges) : []);
+  const hasPureLegacyV1 = nodes.length > 0
+    && nodes.every((n) => ["themes", "styles", "recipe", "generate", "frame", "export"].includes(String(n?.type || "")));
+  if (!hasPureLegacyV1) {
+    const usedIds = new Set();
+    const cleanNodes = [];
+    const sourceNodes = nodes.length ? nodes : blankGraph(catalog).nodes;
+    for (let idx = 0; idx < sourceNodes.length; idx++) {
+      const n = sourceNodes[idx];
+      if (!n || typeof n !== "object") continue;
+      const { type, forcedParam } = normalizeCanvasNodeTypeAlias(n.type, n);
+      if (!type) continue;
+      let id = String(n.id || "").trim();
+      if (!id || usedIds.has(id)) {
+        const base = id || `${type}_${idx + 1}`;
+        id = base;
+        let seq = 2;
+        while (usedIds.has(id)) id = `${base}_${seq++}`;
+      }
+      usedIds.add(id);
+      const baseNode = { ...n, id, type };
+
+      if (type === "persona" || type === "topics" || type === "batch_runner") {
+        cleanNodes.push(normalizeXhsBatchNode(baseNode, catalog));
+      } else if (type === "novel_book" || type === "novel_source" || type === "novel_bible" || type === "novel_director" || type === "novel_video") {
+        cleanNodes.push(normalizeNovelPromoNode(baseNode, catalog));
+      } else if (type === "parameters") {
+        cleanNodes.push(normalizeParametersNode(baseNode, catalog));
+      } else if (type === "parameter") {
+        cleanNodes.push(normalizeParameterNode(baseNode, catalog, forcedParam));
+      } else if (type === "combine") {
+        cleanNodes.push({
+          ...baseNode,
+          mode: baseNode.mode === "zip" ? "zip" : "cartesian",
+        });
+      } else if (type === "reference") {
+        cleanNodes.push({
+          ...baseNode,
+          title: baseNode.title || "参考图",
+          refMode: baseNode.refMode === "variants" ? "variants" : "bundle",
+          defaultRole: baseNode.defaultRole || "",
+          defaultNote: baseNode.defaultNote || "",
+          refs: normalizeRefList(baseNode.refs, baseNode.defaultRole || "", baseNode.defaultNote || ""),
+        });
+      } else if (type === "output") {
+        cleanNodes.push({
+          ...baseNode,
+          mode: baseNode.mode === "zip" ? "zip" : "cartesian",
+          repeat: Math.max(1, Math.min(200, Number(baseNode.repeat ?? 1) || 1)),
+          resolution: RESOLUTIONS.includes(baseNode.resolution) ? baseNode.resolution : "1k",
+        });
+      } else if (type === "copy") {
+        const plat = COPY_PLATFORMS.some((p) => p.id === baseNode.platform) ? baseNode.platform : "xiaohongshu";
+        const platObj = COPY_PLATFORMS.find((p) => p.id === plat);
+        cleanNodes.push({
+          ...baseNode,
+          title: baseNode.title || platObj?.defaultTitle || "文案生成",
+          platform: plat,
+          tone: String(baseNode.tone || "干货种草"),
+          requirement: String(baseNode.requirement || ""),
+          modelRef: String(baseNode.modelRef || ""),
+          skillIds: Array.isArray(baseNode.skillIds) ? baseNode.skillIds.filter(Boolean) : [],
+          result: baseNode.result && typeof baseNode.result === "object" ? baseNode.result : null,
+        });
+      } else if (type === "post") {
+        cleanNodes.push({
+          ...baseNode,
+          title: baseNode.title || "小红书笔记",
+          platform: COPY_PLATFORMS.some((p) => p.id === baseNode.platform) ? baseNode.platform : "xiaohongshu",
+          postId: String(baseNode.postId || ""),
+          postSig: String(baseNode.postSig || ""),
+          textConflict: Boolean(baseNode.textConflict),
+          preview: baseNode.preview && typeof baseNode.preview === "object" ? baseNode.preview : null,
+        });
+      }
+    }
+    if (!cleanNodes.length) {
+      return blankGraph(catalog);
+    }
+    const cleanEdges = repairNormalizedV2Graph(cleanNodes, nodes.length ? edges : blankGraph(catalog).edges);
+    return {
+      format: 2,
+      nodes: cleanNodes,
+      edges: cleanEdges,
+    };
+  }
+
+  const migratedNodes = [];
+  const idMap = new Map();
+  for (const n of nodes) {
+    if (n.type === "frame" || n.type === "export") continue;
+    if (n.type === "themes") {
+      migratedNodes.push({ id: n.id, type: "parameter", parameter: "prompt", values: n.data?.items?.length ? n.data.items : [""], x: n.x ?? 40, y: n.y ?? 40 });
+    } else if (n.type === "styles") {
+      migratedNodes.push({ id: n.id, type: "parameter", parameter: "style1", values: n.data?.items?.length ? n.data.items : [randomFreeStyleCode(catalog?.styles)], x: n.x ?? 40, y: n.y ?? 260 });
+    } else if (n.type === "recipe") {
+      const rec = n.data?.recipeId ? recipes.find((r) => r.id === n.data.recipeId) : null;
+      migratedNodes.push({
+        id: n.id,
+        type: "parameters",
+        mode: "cartesian",
+        x: n.x ?? 40,
+        y: n.y ?? 360,
+        fieldOrder: ["style1", "layout", "ratio"],
+        fields: {
+          style1: [rec?.styleIds?.[0] || n.data?.style || randomFreeStyleCode(catalog?.styles)],
+          layout: [rec?.layoutId || n.data?.layout || ""],
+          ratio: [rec?.ratio || n.data?.ratio || "3:4"],
+        },
+      });
+    } else if (n.type === "generate") {
+      migratedNodes.push({
+        id: n.id,
+        type: "output",
+        mode: "cartesian",
+        repeat: 1,
+        resolution: "1k",
+        x: n.x ?? 440,
+        y: n.y ?? 160,
+        runId: n.data?.runId || "",
+      });
+    }
+    idMap.set(n.id, n.id);
+  }
+  const migratedEdges = edges.filter((e) => idMap.has(e.from) && idMap.has(e.to));
+  return {
+    format: 2,
+    nodes: migratedNodes.length ? migratedNodes : blankGraph(catalog).nodes,
+    edges: migratedEdges,
+  };
+}
+
+// Templates / AI-built graphs that pair images with copy get a post node so the
+// result lands in Works → 笔记 without manual wiring (#165).
+function ensurePostNode(graph) {
+  const nodes = graph.nodes || [];
+  const edges = graph.edges || [];
+  if (nodes.some((n) => n.type === "post")) return graph;
+  const outs = nodes.filter((n) => n.type === "output");
+  const copyNode = nodes.find((n) => n.type === "copy");
+  if (!outs.length || !copyNode) return graph;
+  const all = [...outs, copyNode];
+  const id = uid("post");
+  nodes.push({
+    id,
+    type: "post",
+    title: copyNode.platform && copyNode.platform !== "xiaohongshu" ? "图文笔记" : "小红书笔记",
+    platform: copyNode.platform || "xiaohongshu",
+    postId: "",
+    postSig: "",
+    textConflict: false,
+    preview: null,
+    x: Math.round(Math.max(...all.map((n) => (n.x || 0) + (n.type === "copy" ? 380 : 340))) + 60),
+    y: Math.round(Math.min(...all.map((n) => n.y || 0)) + 120),
+  });
+  outs.forEach((o) => edges.push({ id: uid("edge"), from: o.id, to: id }));
+  edges.push({ id: uid("edge"), from: copyNode.id, to: id });
+  graph.nodes = nodes;
+  graph.edges = edges;
+  return graph;
+}
+
+// In-memory canvas state for the current app session (#254):
+// - Fresh app launch starts on a blank new canvas (never auto-loading old saved docs).
+// - Switching tabs within the same running app preserves the active canvas
+//   (including newly created blank canvases, unsaved edits, or an opened saved doc).
+let sessionCanvasState = null;
+
+export function _resetCanvasSessionForTest() {
+  sessionCanvasState = null;
+}
+
+export async function renderCanvas(host, ctx, params = {}) {
+  host = studioMount(host);
+
+  const [docsRes, tplRes, modRes, recRes, stylesRes, layoutsRes, colorsRes, tonesRes, worksRes, projRes] = await Promise.all([
+    api("GET", "/api/docs/canvas").catch(() => ({ items: [] })),
+    api("GET", "/api/docs/template").catch(() => ({ items: [], builtin: [] })),
+    api("GET", "/api/models").catch(() => ({ site: [], providers: [] })),
+    api("GET", "/api/mine/recipes").catch(() => ({ items: [] })),
+    api("GET", "/api/resources/styles").catch(() => ({ items: [] })),
+    api("GET", "/api/resources/layouts").catch(() => ({ items: [] })),
+    api("GET", "/api/resources/colors").catch(() => ({ items: [] })),
+    api("GET", "/api/resources/tones").catch(() => ({ items: [] })),
+    api("GET", "/api/works?mode=canvas&limit=12").catch(() => ({ items: [] })),
+    api("GET", "/api/canvas/projects").catch(() => null),
+  ]);
+  if (!host.isConnected) return;
+
+  const projectState = {
+    active: projRes?.active || {
+      dir: String(docsRes?.projectDir || "").trim(),
+      name: "默认项目",
+      active: true,
+      exists: true,
+      isDefault: true,
+      canvasCount: (docsRes.items || []).length,
+    },
+    defaultDir: String(projRes?.defaultDir || "").trim(),
+    items: Array.isArray(projRes?.items) ? projRes.items : [],
+    switcherOpen: false,
+  };
+  if (projRes?.fallbackFrom) {
+    toast("原项目目录已不存在，已自动切换回默认项目");
+  }
+
+  const catalog = {
+    styles: stylesRes.items || [],
+    layouts: layoutsRes.items || [],
+    colors: colorsRes.items || [],
+    tones: tonesRes.items || [],
+  };
+  let docs = docsRes.items || [];
+  const builtins = tplRes.builtin || [];
+  const userTpls = tplRes.items || [];
+  const recipes = recRes.items || [];
+
+  const root = el("div", { class: "creation-page creation-canvas" });
+  host.appendChild(root);
+
+  const initialRuns = Array.isArray(worksRes.items) ? worksRes.items : [];
+  const runsById = new Map();
+  initialRuns.forEach((r) => { if (r?.id) runsById.set(r.id, r); });
+
+  const requestedDocId = String(params.docId || "").trim();
+  let state;
+  let shouldFetchRequestedDoc = false;
+
+  if (sessionCanvasState && (!requestedDocId || sessionCanvasState.docId === requestedDocId)) {
+    state = sessionCanvasState;
+    // Merge fresh run records fetched on re-entry into lookup map while keeping recentRuns scoped to THIS canvas (#392).
+    if (!(state.runsById instanceof Map)) state.runsById = new Map();
+    if (!(state.ownedRunIds instanceof Set)) state.ownedRunIds = new Set();
+    initialRuns.forEach((r) => { if (r?.id) state.runsById.set(r.id, r); });
+    // Reset transient drag/wiring flags on view remount.
+    state.connectFrom = "";
+    state.assistantBusy = false;
+    state.architectBusy = false;
+    state.materializing = false;
+    if (!Array.isArray(state.architectMessages)) state.architectMessages = [];
+    if (typeof state.onboardingActive !== "boolean") {
+      state.onboardingActive = !state.docId && !(state.graph?.nodes?.length);
+    }
+    if (!Array.isArray(state.assistantRecommendedStyles)) state.assistantRecommendedStyles = [];
+    if (typeof state.assistantRecBarDismissed !== "boolean") state.assistantRecBarDismissed = false;
+    state.copyRunningIds = new Set();
+    if (!(state.selectedOrdinals instanceof Set)) state.selectedOrdinals = new Set();
+    if (!(state.activeFieldTabs instanceof Map)) state.activeFieldTabs = new Map();
+    if (!state.modelRef) state.modelRef = readModelPref("canvas", "image") || modRes.defaultModel || "site:gpt-image-2.6";
+    if (!state.assistantModelRef) state.assistantModelRef = readModelPref("canvas", "text") || modRes.sceneModels?.canvas || modRes.defaultTextModel || "";
+    // If the saved doc was deleted outside Canvas, keep the user's in-memory graph as unsaved.
+    if (state.docId && !docs.some((d) => d.id === state.docId)) {
+      state.docId = "";
+    }
+    if (!state.lastSnapshot) {
+      state.lastSnapshot = JSON.stringify({ name: state.name, graph: state.graph });
+    }
+    if (!(state.aiNamedDocIds instanceof Set)) {
+      state.aiNamedDocIds = new Set();
+    }
+  } else {
+    const freshGraph = requestedDocId ? blankGraph(catalog) : emptyOnboardingGraph();
+    state = {
+      docId: requestedDocId,
+      workspaceKey: uid("wf"),
+      projectDir: projectState.active && !projectState.active.isDefault ? String(projectState.active.dir || "").trim() : "",
+      outputRelDir: "",
+      outputDir: "",
+      name: "未命名画布",
+      nameManual: false,
+      autoTitlePromptSig: "",
+      aiNamedDocIds: new Set(),
+      executed: Boolean(requestedDocId),
+      onboardingActive: !requestedDocId,
+      materializing: false,
+      architectMessages: [],
+      architectDraft: "",
+      architectBusy: false,
+      modelRef: readModelPref("canvas", "image") || modRes.defaultModel || "site:gpt-image-2.6",
+      view: "free", // free | guided
+      panX: 0,
+      panY: 0,
+      scale: 1,
+      selectedId: "",
+      selectedEdgeId: "",
+      connectFrom: "",
+      dirty: false,
+      activePanel: "", // "" | "assistant" | "preview" | "batch"
+      activeBatchId: "",
+      assistantPrompt: "",
+      assistantModelRef: readModelPref("canvas", "text") || modRes.sceneModels?.canvas || modRes.defaultTextModel || "",
+      assistantBusy: false,
+      assistantRecommendedStyles: [],
+      assistantRecBarDismissed: false,
+      copyRunningIds: new Set(),
+      outputNodeId: "",
+      selectedOrdinals: new Set(),
+      activeFieldTabs: new Map(),
+      graph: freshGraph,
+      ownedRunIds: new Set(),
+      activeRun: null,
+      recentRuns: [],
+      runsById,
+      undoStack: [],
+      redoStack: [],
+      lastSnapshot: JSON.stringify({ name: "未命名画布", graph: freshGraph }),
+    };
+    sessionCanvasState = state;
+    shouldFetchRequestedDoc = Boolean(requestedDocId);
+  }
+
+  function isRunOwnedByCurrentCanvas(r) {
+    if (!r?.id) return false;
+    if (state.ownedRunIds instanceof Set && state.ownedRunIds.has(r.id)) return true;
+    if ((state.graph?.nodes || []).some((n) => n.type === "output" && n.runId === r.id)) return true;
+    const gid = String(r.groupId || "").trim();
+    if (!gid) return false;
+    if (state.docId && gid === state.docId) return true;
+    if (state.workspaceKey && gid === state.workspaceKey) return true;
+    return false;
+  }
+
+  function syncScopedCanvasRuns() {
+    if (!(state.ownedRunIds instanceof Set)) state.ownedRunIds = new Set();
+    for (const n of (state.graph?.nodes || [])) {
+      if (n?.type === "output" && n.runId) state.ownedRunIds.add(n.runId);
+    }
+    const scoped = Array.from(state.runsById.values())
+      .filter((r) => isRunOwnedByCurrentCanvas(r))
+      .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+    state.recentRuns = scoped.slice(0, 16);
+    if (state.activeRun?.id && isRunOwnedByCurrentCanvas(state.activeRun) && state.runsById.has(state.activeRun.id)) {
+      state.activeRun = state.runsById.get(state.activeRun.id);
+    } else {
+      state.activeRun = state.recentRuns[0] || null;
+    }
+  }
+
+  function resetCanvasRuntimeScope() {
+    state.workspaceKey = uid("wf");
+    state.ownedRunIds = new Set();
+    state.recentRuns = [];
+    state.activeRun = null;
+    state.activeBatchId = "";
+    state.outputNodeId = "";
+    state.selectedOrdinals = new Set();
+    if (state.activePanel === "batch" || state.activePanel === "preview") {
+      state.activePanel = "";
+    }
+  }
+
+  syncScopedCanvasRuns();
+
+  function upsertRun(runObj) {
+    if (!runObj?.id) return;
+    state.runsById.set(runObj.id, runObj);
+    if (!isRunOwnedByCurrentCanvas(runObj)) return;
+    const idx = state.recentRuns.findIndex((r) => r.id === runObj.id);
+    if (idx >= 0) state.recentRuns[idx] = runObj;
+    else state.recentRuns.unshift(runObj);
+    if (state.recentRuns.length > 16) state.recentRuns = state.recentRuns.slice(0, 16);
+    if (!state.activeRun || state.activeRun.id === runObj.id) state.activeRun = runObj;
+  }
+
+  function loadDocObj(doc) {
+    state.onboardingActive = false;
+    state.materializing = false;
+    state.docId = doc.id || "";
+    state.workspaceKey = doc.id || uid("wf");
+    state.name = doc.name || "未命名画布";
+    state.nameManual = Boolean(doc.name && !isPlaceholderCanvasTitle(doc.name));
+    state.autoTitlePromptSig = "";
+    state.executed = Boolean(doc.id);
+    const d = typeof doc.data === "string" ? JSON.parse(doc.data) : (doc.data || {});
+    if (d.aiNamed && doc.id && state.aiNamedDocIds instanceof Set) {
+      state.aiNamedDocIds.add(doc.id);
+    }
+    state.projectDir = typeof d.projectDir === "string" ? d.projectDir.trim() : "";
+    state.outputRelDir = typeof d.outputRelDir === "string" ? d.outputRelDir.trim() : "";
+    state.outputDir = "";
+    state.graph = normalizeGraphData(d, catalog, recipes);
+    state.assistantRecommendedStyles = normalizeRecommendedStyles(d.recommendedStyles, catalog);
+    state.assistantRecBarDismissed = false;
+    if (typeof d.panX === "number") state.panX = d.panX;
+    if (typeof d.panY === "number") state.panY = d.panY;
+    if (typeof d.scale === "number") state.scale = d.scale;
+    state.view = "free";
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+    }
+    state.selectedId = "";
+    state.selectedEdgeId = "";
+    state.connectFrom = "";
+    state.dirty = false;
+    state.undoStack = [];
+    state.redoStack = [];
+    state.lastSnapshot = JSON.stringify({ name: state.name, graph: state.graph });
+
+    const batchNode = (state.graph.nodes || []).find((n) => (n.type === "batch_runner" || n.type === "novel_director") && n.batchId);
+    state.activeBatchId = batchNode?.batchId || "";
+    state.ownedRunIds = new Set((state.graph.nodes || []).filter((n) => n.type === "output" && n.runId).map((n) => n.runId));
+    if (!batchNode && state.activePanel === "batch") state.activePanel = "";
+    const loadedImgModel = (state.graph.nodes || [])
+      .map((n) => (n.type === "output" || n.type === "batch_runner" || n.type === "novel_director") ? String(n.modelRef || "").trim() : "")
+      .find(Boolean);
+    const loadedTextModel = (state.graph.nodes || [])
+      .map((n) => (n.type === "novel_source" || n.type === "copy" || n.type === "topics")
+        ? String(n.modelRef || "").trim()
+        : ((n.type === "novel_director" || n.type === "batch_runner") ? String(n.copyModelRef || "").trim() : ""))
+      .find(Boolean);
+    if (loadedImgModel) state.modelRef = loadedImgModel;
+    if (loadedTextModel) state.assistantModelRef = loadedTextModel;
+    syncScopedCanvasRuns();
+    if (typeof syncBottomDockModels === "function") syncBottomDockModels();
+  }
+
+  function hydrateLoadedCanvasRuntime() {
+    const batchNodes = (state.graph.nodes || []).filter((n) => (n.type === "batch_runner" || n.type === "novel_director") && n.batchId);
+    batchNodes.forEach((n) => {
+      if (xhsBatch && typeof xhsBatch.refreshBatchDetail === "function") {
+        void xhsBatch.refreshBatchDetail(n.batchId, true).then((d) => {
+          if (d) renderWorkspace();
+        });
+      }
+    });
+    const outRunIds = [...new Set((state.graph.nodes || []).filter((n) => n.type === "output" && n.runId).map((n) => n.runId))];
+    outRunIds.slice(0, 6).forEach((rid) => {
+      if (state.runsById.has(rid)) return;
+      void api("GET", `/api/works/${encodeURIComponent(rid)}`).then((detail) => {
+        if (detail?.run) {
+          upsertRun(detail.run);
+          renderWorkspace();
+        }
+      }).catch(() => {});
+    });
+  }
+
+  if (shouldFetchRequestedDoc && state.docId) {
+    try {
+      const got = await api("GET", `/api/docs/canvas/${encodeURIComponent(state.docId)}`);
+      if (!host.isConnected) return;
+      if (got.doc) loadDocObj(got.doc);
+      else state.docId = "";
+    } catch {
+      state.docId = "";
+    }
+  }
+
+  let autoSaveTimer = null;
+  function scheduleAutoSave() {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+    }
+    if (!state.docId || !state.dirty || state.onboardingActive) return;
+    autoSaveTimer = setTimeout(() => {
+      autoSaveTimer = null;
+      if (root.isConnected && state.docId && state.dirty && !state.onboardingActive) {
+        void saveCanvas({ silent: true, auto: true });
+      }
+    }, 1600);
+  }
+
+  function recordEdit(reRender = false) {
+    const snap = JSON.stringify({ name: state.name, graph: state.graph });
+    if (snap !== state.lastSnapshot) {
+      state.undoStack.push(state.lastSnapshot);
+      if (state.undoStack.length > 40) state.undoStack.shift();
+      state.redoStack = [];
+      state.lastSnapshot = snap;
+      state.dirty = true;
+    }
+    updateStatusAndSummaries();
+    scheduleAutoSave();
+    if (reRender) renderWorkspace();
+  }
+
+  function undo() {
+    if (!state.undoStack.length) return;
+    state.redoStack.push(JSON.stringify({ name: state.name, graph: state.graph }));
+    const prev = JSON.parse(state.undoStack.pop());
+    state.name = prev.name;
+    state.graph = prev.graph;
+    state.lastSnapshot = JSON.stringify(prev);
+    state.dirty = true;
+    renderWorkspace();
+  }
+
+  function redo() {
+    if (!state.redoStack.length) return;
+    state.undoStack.push(JSON.stringify({ name: state.name, graph: state.graph }));
+    const next = JSON.parse(state.redoStack.pop());
+    state.name = next.name;
+    state.graph = next.graph;
+    state.lastSnapshot = JSON.stringify(next);
+    state.dirty = true;
+    renderWorkspace();
+  }
+
+  // ==================== Graph Matching & Cartesian / Zip Engine ====================
+  function upstreamSources(nodeId, visited = new Set()) {
+    if (visited.has(nodeId)) return [];
+    visited.add(nodeId);
+    const inEdges = dedupeGraphEdges(state.graph.edges.filter((e) => e.to === nodeId));
+    const list = [];
+    for (const edge of inEdges) {
+      const src = state.graph.nodes.find((n) => n.id === edge.from);
+      if (!src) continue;
+      if (src.type === "reference") {
+        const cleanRefs = normalizeRefList(src.refs, src.defaultRole || "", src.defaultNote || "");
+        if (!cleanRefs.length) {
+          list.push({
+            field: "refs",
+            name: src.title || "参考图",
+            values: [[]],
+            refMode: src.refMode || "bundle",
+          });
+        } else if (src.refMode === "variants") {
+          list.push({
+            field: "refs",
+            name: src.title || "参考图",
+            values: cleanRefs.map((r) => [r]),
+            refMode: "variants",
+          });
+        } else {
+          list.push({
+            field: "refs",
+            name: src.title || "参考图",
+            values: [cleanRefs],
+            refMode: "bundle",
+          });
+        }
+      } else if (src.type === "parameter") {
+        const vals = Array.isArray(src.values) ? src.values : (src.values = [initialCandidate(src.parameter, catalog)]);
+        list.push({
+          field: src.parameter,
+          name: PARAM_LABELS[src.parameter] || src.parameter,
+          values: src.parameter === "refs" ? vals.map((g) => normalizeRefList(Array.isArray(g) ? g : [g])) : vals,
+          extraRowProps: src.parameter === "layout"
+            ? { comicNarration: src.comicNarration !== false, comicBubble: src.comicBubble !== false }
+            : null,
+        });
+      } else if (src.type === "parameters") {
+        const order = src.fieldOrder || Object.keys(src.fields || {});
+        const fieldSources = order
+          .filter((f) => hasOwn(src.fields || {}, f))
+          .map((f) => {
+            const rawField = src.fields[f];
+            const rawVals = Array.isArray(rawField) ? rawField : (rawField != null && rawField !== "" ? [rawField] : []);
+            return {
+              field: f,
+              name: PARAM_LABELS[f] || f,
+              values: f === "refs"
+                ? (rawVals.length ? rawVals.map((g) => normalizeRefList(Array.isArray(g) ? g : [g])) : [[]])
+                : rawVals,
+            };
+          });
+        if (hasOwn(src.fields || {}, "layout")) {
+          fieldSources.push(
+            { field: "comicNarration", name: "旁白", values: [src.comicNarration !== false] },
+            { field: "comicBubble", name: "气泡文字", values: [src.comicBubble !== false] }
+          );
+        }
+        const combined = expandSourceList(fieldSources, src.mode || "cartesian");
+        list.push({
+          combinedRows: combined.rows,
+          count: combined.rows.length,
+          name: "出图参数",
+          error: combined.error || "",
+          mode: src.mode || "cartesian",
+          fieldCountSummary: fieldSources.filter((s) => (s.values || []).length > 1).map((s) => `${s.values.length} 个${s.name}`),
+        });
+      } else if (src.type === "combine") {
+        const up = upstreamSources(src.id, visited);
+        const expanded = expandRowsFromSources(up, src.mode || "cartesian");
+        list.push({
+          combinedRows: expanded.rows,
+          count: expanded.rows.length,
+          name: "上游组合",
+          error: expanded.error || "",
+          mode: src.mode || "cartesian",
+        });
+      }
+    }
+    return list;
+  }
+
+  function expandSourceList(sources, mode = "cartesian") {
+    const clean = sources.filter((s) => (
+      Array.isArray(s.combinedRows)
+        ? s.combinedRows.length > 0
+        : (Array.isArray(s.values) ? s.values.length > 0 : (s.values != null && s.values !== ""))
+    ));
+    return { sources: clean, ...expandRowsFromSources(clean, mode) };
+  }
+
+  function expandRowsFromSources(sources, mode = "cartesian") {
+    if (!sources.length) return { rows: [], error: "请连接上游参数或参考图节点，或添加候选值", count: 0 };
+    const normalized = sources.map((s) => {
+      if (Array.isArray(s.combinedRows)) return s.combinedRows;
+      const arr = Array.isArray(s.values) ? s.values : (s.values != null && s.values !== "" ? [s.values] : []);
+      return arr.map((val) => (s.extraRowProps ? { ...s.extraRowProps, [s.field]: val } : { [s.field]: val }));
+    });
+    const lengths = normalized.map((arr) => arr.length);
+    const longest = Math.max(1, ...lengths);
+    if (mode === "zip") {
+      if (lengths.some((len) => len !== 1 && len !== longest)) {
+        return { rows: [], error: "按顺序配对时，各多项参数的候选数需一致（仅 1 项的参数会复用）", count: 0 };
+      }
+      const rows = [];
+      for (let i = 0; i < longest; i++) {
+        let merged = {};
+        normalized.forEach((arr) => {
+          merged = mergeRowPieces(merged, arr[arr.length === 1 ? 0 : i]);
+        });
+        rows.push(merged);
+      }
+      return { rows, error: "", count: rows.length };
+    }
+    // cartesian (with multi-ref merging!)
+    let rows = [{}];
+    for (const arr of normalized) {
+      const next = [];
+      for (const base of rows) {
+        for (const piece of arr) {
+          next.push(mergeRowPieces(base, piece));
+        }
+      }
+      rows = next;
+      if (rows.length > 200) {
+        return { rows: rows.slice(0, 200), error: "组合数已超 200 张上限，请适当精简候选数量", count: rows.length };
+      }
+    }
+    return { rows, error: "", count: rows.length };
+  }
+
+  function rowToGenerateItem(row) {
+    const fallbackStyle = state.fallbackStyle || (state.fallbackStyle = randomFreeStyleCode(catalog?.styles));
+    const s1 = typeof row.style1 === "object" && row.style1 ? (row.style1.style1 || "") : (row.style1 || fallbackStyle);
+    const s2 = typeof row.style1 === "object" && row.style1 ? (row.style1.style2 || "") : "";
+    const color = Array.isArray(row.colors) ? (row.colors[0] || "") : (row.colors || "");
+    const tone = Array.isArray(row.tones) ? (row.tones[0] || "") : (row.tones || "");
+    const mood = Array.isArray(row.moods) ? row.moods.join("，") : (row.moods || "");
+    const ws = row.whitespace || "";
+    const mode = isLogoLayout(row.layout, catalog?.layouts) ? "pure-image" : (row.mode || "graphic-text");
+    const isComic = mode !== "pure-image" && isComicStoryboardLayout(row.layout, catalog?.layouts);
+    const extraParts = [];
+    if (ws) extraParts.push(`留白程度：${({ normal: "正常", moderate: "适中", high: "大量" })[ws] || ws}`);
+    if (mode === "poster") extraParts.push("海报设计，文字参与构图，突出主标题与视觉层级。");
+    const refSpecs = normalizeRefList(row.refs).map((r) => ({
+      path: r.path,
+      label: r.label || "",
+      role: r.role || "",
+      note: r.note || "",
+      source: r.source || "upload",
+      galleryId: r.galleryId || "",
+      itemId: r.itemId || "",
+      variant: r.variant || "",
+      assetId: r.assetId || "",
+    }));
+    return {
+      theme: String(row.prompt || "").trim() || (refSpecs.length ? "基于所附参考图的手绘创作" : "手绘视觉主题展示"),
+      text: String(row.text || "").trim(),
+      style: s1,
+      style2: s2,
+      layout: row.layout || "",
+      comicNarration: isComic ? (row.comicNarration !== false) : false,
+      comicBubble: isComic ? (row.comicBubble !== false) : false,
+      color,
+      tone,
+      mood,
+      ratio: row.ratio || "3:4",
+      mode,
+      extra: extraParts.join("\n"),
+      refs: refSpecs.map((r) => r.path),
+      refSpecs,
+    };
+  }
+
+  function expandCopyNode(copyNode) {
+    if (!copyNode) return { items: [], error: "请添加「文案生成」节点", count: 0 };
+    const sources = upstreamSources(copyNode.id);
+    if (!sources.length) {
+      return { items: [], error: "请将左侧参数或参考图节点的输出圆点连到这里", count: 0 };
+    }
+    const errSource = sources.find((s) => s.error);
+    if (errSource) return { items: [], error: errSource.error, count: 0 };
+    const mode = sources.length === 1 ? "cartesian" : (copyNode.mode || "cartesian");
+    const expanded = expandRowsFromSources(sources, mode);
+    if (expanded.error) return { items: [], error: expanded.error, count: 0 };
+    const seen = new Set();
+    const items = [];
+    for (const row of expanded.rows) {
+      const hasContent = String(row.prompt || "").trim() || String(row.text || "").trim() || (Array.isArray(row.refs) && row.refs.length > 0);
+      if (!hasContent) continue;
+      const it = rowToGenerateItem(row);
+      const dedupeKey = `${it.theme}\n${it.text}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      items.push({
+        theme: it.theme,
+        text: it.text,
+        style: it.style,
+        layout: it.layout,
+        ratio: it.ratio,
+        refSpecs: (it.refSpecs || []).map((r) => ({ label: r.label || "", role: r.role || "", note: r.note || "" })),
+      });
+      if (items.length >= 24) break;
+    }
+    if (!items.length) {
+      return { items: [], error: "请先在上游参数节点填写至少 1 条主题内容", count: 0 };
+    }
+    return { items, error: "", count: items.length };
+  }
+
+  function expandOutputNode(outNode) {
+    if (!outNode) return { items: [], rows: [], error: "请添加「批量出图」节点", count: 0, formula: "" };
+    const sources = upstreamSources(outNode.id);
+    if (!sources.length) {
+      return { items: [], rows: [], error: "请将左侧参数或参考图节点的输出圆点连到这里", count: 0, formula: "" };
+    }
+    const errSource = sources.find((s) => s.error);
+    if (errSource) return { items: [], rows: [], error: errSource.error, count: 0, formula: "" };
+    const mode = sources.length === 1 ? "cartesian" : (outNode.mode || "cartesian");
+    const expanded = expandRowsFromSources(sources, mode);
+    if (expanded.error) return { items: [], rows: [], error: expanded.error, count: expanded.count, formula: "" };
+    const repeat = Math.max(1, Math.min(200, Number(outNode.repeat ?? 1)));
+    const rows = [];
+    for (const row of expanded.rows) {
+      for (let r = 0; r < repeat; r++) rows.push(row);
+    }
+    if (rows.length > 200) {
+      return { items: [], rows: [], error: `总计 ${rows.length} 张，超过单批 200 张上限`, count: rows.length, formula: "" };
+    }
+    let formula = "";
+    if (sources.length === 1 && sources[0].combinedRows) {
+      const s0 = sources[0];
+      formula = s0.mode === "zip"
+        ? `按顺序配对 ${s0.count} 组 × 每组 ${repeat} 张`
+        : `${s0.fieldCountSummary?.length ? s0.fieldCountSummary.join(" × ") : `${s0.count} 组`} × 每组 ${repeat} 张`;
+    } else {
+      const terms = sources.map((s) => (s.combinedRows ? `${s.count} 组` : `${(s.values || []).length} 个${s.name}`));
+      formula = `${terms.join(" × ")} × 每组 ${repeat} 张`;
+    }
+    const items = rows.map(rowToGenerateItem);
+    return { items, rows, error: "", count: items.length, formula };
+  }
+
+  function simpleFlow() {
+    const out = state.graph.nodes.find((n) => n.type === "output");
+    const group = state.graph.nodes.find((n) => n.type === "parameters");
+    if (!out || !group) return null;
+    if (!state.graph.edges.some((e) => e.from === group.id && e.to === out.id)) return null;
+    const refs = state.graph.nodes.filter((n) => n.type === "reference" && state.graph.edges.some((e) => e.from === n.id && e.to === out.id));
+    return { group, refs, output: out };
+  }
+  function canGuide() {
+    return Boolean(simpleFlow());
+  }
+
+  function customModelLacksRefFlag(modelRef) {
+    const ref = String(modelRef || "").trim();
+    if (!ref || ref.startsWith("site:")) return false;
+    const colon = ref.indexOf(":");
+    if (colon <= 0) return false;
+    const pid = ref.slice(0, colon);
+    const mid = ref.slice(colon + 1);
+    const prov = (modRes.providers || []).find((p) => p.id === pid);
+    const mod = (prov?.models || []).find((m) => m.id === mid);
+    return Boolean(mod && mod.canRefImage === false);
+  }
+
+  function formatValueSummary(fieldName, val) {
+    if (fieldName === "refs") {
+      const list = normalizeRefList(val);
+      if (!list.length) return { text: "", img: "", local: false };
+      const label = list.map((r, i) => `图${i + 1}${r.role ? `(${r.role})` : ""}`).join("+");
+      return { text: label, img: list[0].path, local: true };
+    }
+    if (fieldName === "style1") {
+      if (typeof val === "object" && val) {
+        const n1 = resourceName(catalog.styles.find((s) => s.number === val.style1)) || val.style1;
+        const n2 = val.style2 ? resourceName(catalog.styles.find((s) => s.number === val.style2)) || val.style2 : "";
+        return { text: n2 ? `${val.style1} + ${val.style2}` : `${val.style1} ${n1}`, img: catalog.styles.find((s) => s.number === val.style1)?.image || "" };
+      }
+      const st = catalog.styles.find((s) => s.number === val);
+      return { text: val ? `${val} ${st ? resourceName(st) : ""}`.trim() : "", img: st?.image || "" };
+    }
+    if (fieldName === "layout") {
+      const l = catalog.layouts.find((x) => resourceId(x) === val);
+      return { text: val ? `${val} ${l ? resourceName(l) : ""}`.trim() : "", img: l?.image || "" };
+    }
+    if (fieldName === "colors") {
+      const list = Array.isArray(val) ? val : [val].filter(Boolean);
+      const c = catalog.colors.find((x) => resourceId(x) === list[0]);
+      return { text: list.join(" / "), img: c?.image || "" };
+    }
+    if (fieldName === "tones") {
+      const list = Array.isArray(val) ? val : [val].filter(Boolean);
+      const t = catalog.tones.find((x) => resourceId(x) === list[0]);
+      return { text: list.join(" / "), img: t?.image || "" };
+    }
+    if (fieldName === "mode") {
+      return { text: ({ "pure-image": "纯图", "graphic-text": "图文", poster: "海报" })[val] || val, img: "" };
+    }
+    if (fieldName === "whitespace") {
+      return { text: ({ "": "不限", normal: "正常留白", moderate: "适中留白", high: "大量留白" })[val] || val, img: "" };
+    }
+    if (Array.isArray(val)) return { text: val.join("、"), img: "" };
+    return { text: String(val || ""), img: "" };
+  }
+
+  // ==================== Header & Toolbar (#459) ====================
+  const titleIn = el("input", {
+    type: "text",
+    class: "pc-title-input",
+    value: state.name || "参数组合画布",
+    "aria-label": "当前画布名称",
+    title: "点击直接修改画布名称",
+  });
+  titleIn.addEventListener("input", () => {
+    const trimmed = titleIn.value.trim();
+    state.name = trimmed || "未命名画布";
+    state.nameManual = Boolean(trimmed && !isPlaceholderCanvasTitle(trimmed));
+    recordEdit(false);
+  });
+  titleIn.addEventListener("change", () => {
+    if (state.docId) {
+      void saveCanvas({ silent: true });
+    }
+  });
+  titleIn.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      titleIn.blur();
+    }
+  });
+
+  const saveDot = el("span", {
+    class: "pc-save-dot",
+    role: "status",
+    title: "新画布",
+    "aria-label": "新画布",
+  });
+
+  function activeProjectName() {
+    const act = projectState.active;
+    if (!act || act.isDefault) return "默认项目";
+    return String(act.name || "").trim() || "默认项目";
+  }
+
+  function activeProjectDirPath() {
+    return String(projectState.active?.dir || "").trim();
+  }
+
+  function applyProjectsPayload(payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.active) projectState.active = payload.active;
+    if (typeof payload.defaultDir === "string") projectState.defaultDir = payload.defaultDir;
+    if (Array.isArray(payload.items)) projectState.items = payload.items;
+  }
+
+  function shortenPathHint(rawPath) {
+    const s = String(rawPath || "").trim();
+    if (!s) return "";
+    const norm = s.replace(/\\/g, "/");
+    const parts = norm.split("/").filter(Boolean);
+    if (parts.length <= 2) return s;
+    return `…/${parts.slice(-2).join("/")}`;
+  }
+
+  const recentLabel = el("span", { class: "pc-history-label" }, activeProjectName());
+  const recentCountBadge = el("span", { class: "pc-doc-count" }, docs.length ? String(docs.length) : "");
+  recentCountBadge.hidden = !docs.length;
+  const recentBtn = el("button", {
+    type: "button",
+    class: "pc-ghost-btn pc-history-btn",
+    title: activeProjectDirPath() ? `当前项目：${activeProjectDirPath()}` : "切换项目与画布",
+    "aria-label": "切换项目与画布",
+    "aria-expanded": "false",
+    onClick: async (e) => {
+      e.stopPropagation();
+      const open = !recentWrap.classList.contains("is-open");
+      closeAllPopovers(open ? recentWrap : null);
+      recentWrap.classList.toggle("is-open", open);
+      recentBtn.setAttribute("aria-expanded", String(open));
+      if (!open) {
+        projectState.switcherOpen = false;
+        return;
+      }
+      renderRecentMenu();
+      // Refresh project & scoped canvas list quietly so newly auto-saved or external canvases stay current.
+      try {
+        const [freshProj, freshDocs] = await Promise.all([
+          api("GET", "/api/canvas/projects").catch(() => null),
+          api("GET", "/api/docs/canvas").catch(() => null),
+        ]);
+        if (freshProj) applyProjectsPayload(freshProj);
+        if (Array.isArray(freshDocs?.items)) docs = freshDocs.items;
+        syncRecentBtnLabel();
+        if (recentWrap.classList.contains("is-open")) renderRecentMenu();
+      } catch {}
+    },
+  }, pcIcon("folder", 14), recentLabel, recentCountBadge, pcIcon("chevronDown", 12));
+
+  function syncRecentBtnLabel() {
+    const name = activeProjectName();
+    recentLabel.textContent = name;
+    const dir = activeProjectDirPath();
+    recentBtn.title = dir ? `当前项目：${name}\n${dir}` : `当前项目：${name}`;
+    recentCountBadge.textContent = docs.length ? String(docs.length) : "";
+    recentCountBadge.hidden = !docs.length;
+    if (projectState.active) projectState.active.canvasCount = docs.length;
+    const activeItem = projectState.items.find((p) => p.active);
+    if (activeItem) activeItem.canvasCount = docs.length;
+  }
+
+  let aiNamingBusy = false;
+  const titleAiNameBtn = el("button", {
+    type: "button",
+    class: "pc-title-ai-btn",
+    title: "让 AI 根据当前画布内容自动起名",
+    "aria-label": "AI 自动起名",
+    onClick: async (e) => {
+      e.stopPropagation();
+      if (aiNamingBusy) return;
+      aiNamingBusy = true;
+      titleAiNameBtn.disabled = true;
+      titleAiNameBtn.classList.add("is-busy");
+      try {
+        const res = await requestCanvasAIShortTitle({ force: true, showToast: true });
+        if (res?.title && state.docId) {
+          await saveCanvas({ silent: true, auto: true });
+        }
+      } finally {
+        aiNamingBusy = false;
+        titleAiNameBtn.disabled = false;
+        titleAiNameBtn.classList.remove("is-busy");
+      }
+    },
+  }, pcIcon("sparkles", 14));
+
+  let titleSavingBusy = false;
+  const titleSaveBtn = el("button", {
+    type: "button",
+    class: "pc-title-save-btn",
+    title: "保存当前画布（Ctrl+S）",
+    "aria-label": "保存画布",
+    onClick: async (e) => {
+      e.stopPropagation();
+      if (titleSavingBusy) return;
+      titleSavingBusy = true;
+      titleSaveBtn.disabled = true;
+      titleSaveBtn.classList.add("is-busy");
+      try {
+        const trimmed = titleIn.value.trim();
+        if (trimmed && trimmed !== state.name) {
+          state.name = trimmed;
+          state.nameManual = !isPlaceholderCanvasTitle(trimmed);
+        }
+        await saveCanvas({ silent: false });
+      } finally {
+        titleSavingBusy = false;
+        titleSaveBtn.disabled = false;
+        titleSaveBtn.classList.remove("is-busy");
+      }
+    },
+  }, pcIcon("save", 14));
+
+  const titleDelBtn = el("button", {
+    type: "button",
+    class: "pc-title-del-btn",
+    hidden: true,
+    title: "删除当前已保存画布",
+    "aria-label": "删除当前画布",
+    onClick: (e) => {
+      e.stopPropagation();
+      if (!state.docId) return;
+      const curDoc = docs.find((d) => d.id === state.docId) || { id: state.docId, name: state.name || state.docId };
+      confirmDeleteSavedCanvas(curDoc);
+    },
+  }, pcIcon("trash", 13));
+
+  let recentSearchQuery = "";
+  const recentList = el("div", { class: "pc-recent-list", role: "menu" });
+  const recentWrap = el("div", { class: "pc-open-canvases" }, recentBtn, recentList);
+  const titleWrap = el("div", { class: "pc-title-wrap" }, titleIn, titleAiNameBtn, titleSaveBtn, saveDot, titleDelBtn);
+
+  function formatDocTime(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "本地保存";
+    const dt = new Date(s);
+    if (!Number.isNaN(dt.getTime())) {
+      const mm = String(dt.getMonth() + 1).padStart(2, "0");
+      const dd = String(dt.getDate()).padStart(2, "0");
+      const hh = String(dt.getHours()).padStart(2, "0");
+      const mi = String(dt.getMinutes()).padStart(2, "0");
+      return `${mm}-${dd} ${hh}:${mi}`;
+    }
+    return s.slice(0, 16).replace("T", " ");
+  }
+
+  function confirmDeleteSavedCanvas(docItem) {
+    const name = docItem.name || docItem.id;
+    let deleting = false;
+    showModal(
+      "删除已保存画布",
+      el("div", { class: "col", style: { gap: "8px" } },
+        el("div", null, `确定要删除画布「${name}」吗？`),
+        el("div", { class: "muted", style: { fontSize: "12px" } },
+          "仅删除该画布配置记录，不会删除已生成到本地磁盘的作品图片或角色设定集。"
+        )
+      ),
+      [
+        el("button", { type: "button", class: "btn", onClick: closeModal }, "取消"),
+        el("button", {
+          type: "button",
+          class: "btn btn-danger",
+          onClick: async () => {
+            if (deleting) return;
+            deleting = true;
+            try {
+              await api("DELETE", `/api/docs/canvas/${encodeURIComponent(docItem.id)}`);
+              docs = docs.filter((x) => x.id !== docItem.id);
+              const deletedCurrent = state.docId === docItem.id;
+              closeModal();
+              if (deletedCurrent) {
+                newCanvas();
+              }
+              syncRecentBtnLabel();
+              renderRecentMenu();
+              toast(`已删除画布「${name}」`);
+            } catch (err) {
+              toast(err?.message || "删除画布失败");
+            } finally {
+              deleting = false;
+            }
+          },
+        }, "确认删除"),
+      ]
+    );
+  }
+
+  function openRenameSavedCanvasModal(docItem) {
+    const oldName = docItem.name || docItem.id;
+    const nameInput = el("input", { class: "input", value: oldName, placeholder: "输入新的画布名称", style: { flex: "1" } });
+    let busy = false;
+    const aiBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm",
+      title: "根据该画布内实际内容让 AI 自动起名",
+      onClick: async () => {
+        if (busy) return;
+        busy = true;
+        aiBtn.disabled = true;
+        aiBtn.textContent = "✨ 起名中…";
+        try {
+          const got = await api("GET", `/api/docs/canvas/${encodeURIComponent(docItem.id)}`);
+          const dObj = typeof got?.doc?.data === "string" ? JSON.parse(got.doc.data) : (got?.doc?.data || {});
+          const payload = extractAutoTitlePayloadFromGraph(dObj.nodes || [], oldName, docItem.id);
+          const res = await api("POST", "/api/canvas/auto-title", payload);
+          if (res?.source === "ai" && res?.title) {
+            nameInput.value = res.title;
+            nameInput.focus();
+            nameInput.select();
+          } else {
+            toast("AI 暂不可用，已保留原名称");
+          }
+        } catch (err) {
+          toast(err?.message || "AI 起名失败");
+        } finally {
+          busy = false;
+          aiBtn.disabled = false;
+          aiBtn.textContent = "✨ AI 起名";
+        }
+      },
+    }, "✨ AI 起名");
+
+    showModal(
+      "重命名画布",
+      el("div", { class: "col", style: { gap: "8px", minWidth: "min(400px, 84vw)" } },
+        el("div", { class: "row", style: { gap: "6px", alignItems: "center" } }, nameInput, aiBtn)
+      ),
+      [
+        el("button", { type: "button", class: "btn", onClick: closeModal }, "取消"),
+        el("button", {
+          type: "button",
+          class: "btn btn-primary",
+          onClick: async () => {
+            const nextName = nameInput.value.trim();
+            if (!nextName) {
+              toast("画布名称不能为空");
+              return;
+            }
+            try {
+              const got = await api("GET", `/api/docs/canvas/${encodeURIComponent(docItem.id)}`);
+              const rawData = typeof got?.doc?.data === "string" ? JSON.parse(got.doc.data) : (got?.doc?.data || {});
+              await api("PUT", `/api/docs/canvas/${encodeURIComponent(docItem.id)}`, {
+                name: nextName,
+                data: rawData,
+              });
+              docItem.name = nextName;
+              if (state.docId === docItem.id) {
+                state.name = nextName;
+                state.nameManual = true;
+                if (document.activeElement !== titleIn) titleIn.value = nextName;
+                updateStatusAndSummaries();
+              }
+              closeModal();
+              renderRecentMenu();
+              toast(`已重命名为「${nextName}」`);
+            } catch (err) {
+              toast(err?.message || "重命名失败");
+            }
+          },
+        }, "保存新名字"),
+      ]
+    );
+    nameInput.focus();
+    nameInput.select();
+  }
+
+  let batchRenamingLegacy = false;
+  async function renameLegacyDuplicateCanvases() {
+    if (batchRenamingLegacy) return;
+    const targets = docs.filter((d) => isPlaceholderCanvasTitle(d.name || ""));
+    if (!targets.length) return;
+    batchRenamingLegacy = true;
+    renderRecentMenu();
+    let renamed = 0;
+    const usedNames = docs.filter((d) => !isPlaceholderCanvasTitle(d.name || "")).map((d) => d.name).filter(Boolean);
+    try {
+      for (const d of targets) {
+        try {
+          const got = await api("GET", `/api/docs/canvas/${encodeURIComponent(d.id)}`);
+          const dObj = typeof got?.doc?.data === "string" ? JSON.parse(got.doc.data) : (got?.doc?.data || {});
+          const payload = extractAutoTitlePayloadFromGraph(dObj.nodes || [], d.name || "", d.id, usedNames);
+          const res = await api("POST", "/api/canvas/auto-title", payload);
+          if (res?.source === "ai" && res?.title && res.title !== d.name) {
+            dObj.aiNamed = true;
+            await api("PUT", `/api/docs/canvas/${encodeURIComponent(d.id)}`, {
+              name: res.title,
+              data: dObj,
+            });
+            d.name = res.title;
+            usedNames.push(res.title);
+            if (state.docId === d.id) {
+              state.name = res.title;
+              if (document.activeElement !== titleIn) titleIn.value = res.title;
+              updateStatusAndSummaries();
+            }
+            renamed++;
+            renderRecentMenu();
+          }
+        } catch {}
+      }
+      toast(renamed > 0 ? `已由 AI 为 ${renamed} 个旧画布按内容重新命名` : "AI 暂不可用，旧画布已保持原名称");
+    } finally {
+      batchRenamingLegacy = false;
+      renderRecentMenu();
+    }
+  }
+
+  let switchingProject = false;
+  async function switchCanvasProject(targetDir, { silentToast = false } = {}) {
+    if (switchingProject) return false;
+    switchingProject = true;
+    try {
+      // Auto-save dirty work to the previous project before switching so nothing is lost or misplaced (#465).
+      const hasContentToSave = Boolean(state.docId) || (!state.onboardingActive && (state.graph?.nodes?.length || 0) > 0);
+      if (state.dirty && hasContentToSave) {
+        await saveCanvas({ silent: true, auto: true });
+      }
+      const res = await api("POST", "/api/canvas/projects/select", { dir: String(targetDir || "").trim() });
+      if (res?.projects) applyProjectsPayload(res.projects);
+      docs = Array.isArray(res?.items) ? res.items : [];
+      recentSearchQuery = "";
+      projectState.switcherOpen = false;
+      syncRecentBtnLabel();
+
+      if (docs.length > 0) {
+        const firstDoc = docs[0];
+        try {
+          const got = await api("GET", `/api/docs/canvas/${encodeURIComponent(firstDoc.id)}`);
+          if (got?.doc) {
+            loadDocObj(got.doc);
+            renderWorkspace();
+            hydrateLoadedCanvasRuntime();
+            setTimeout(fitView, 20);
+          } else {
+            newCanvas();
+          }
+        } catch {
+          newCanvas();
+        }
+      } else {
+        newCanvas();
+      }
+
+      if (recentWrap.classList.contains("is-open")) renderRecentMenu();
+      if (!silentToast) {
+        toast(`已切换项目：${activeProjectName()}`);
+      }
+      return true;
+    } catch (err) {
+      toast(err?.message || "切换项目目录失败");
+      return false;
+    } finally {
+      switchingProject = false;
+    }
+  }
+
+  let pickingProjectDir = false;
+  async function pickCanvasProjectDirectory() {
+    if (pickingProjectDir || switchingProject) return;
+    pickingProjectDir = true;
+    try {
+      const picked = await api("POST", "/api/host/pick-directory", {});
+      const chosen = String(picked?.path || "").trim();
+      if (!chosen) return;
+      await switchCanvasProject(chosen);
+    } catch (err) {
+      toast(err?.message || "选择项目目录失败");
+    } finally {
+      pickingProjectDir = false;
+    }
+  }
+
+  async function removeRecentCanvasProject(projItem) {
+    if (!projItem?.dir || projItem.isDefault || switchingProject) return;
+    const wasActive = Boolean(projItem.active);
+    try {
+      const res = await api("DELETE", `/api/canvas/projects?dir=${encodeURIComponent(projItem.dir)}`);
+      if (res?.projects) applyProjectsPayload(res.projects);
+      if (Array.isArray(res?.items)) docs = res.items;
+      syncRecentBtnLabel();
+      if (wasActive) {
+        projectState.switcherOpen = false;
+        if (docs.length > 0) {
+          const got = await api("GET", `/api/docs/canvas/${encodeURIComponent(docs[0].id)}`).catch(() => null);
+          if (got?.doc) {
+            loadDocObj(got.doc);
+            renderWorkspace();
+            hydrateLoadedCanvasRuntime();
+            setTimeout(fitView, 20);
+          } else {
+            newCanvas();
+          }
+        } else {
+          newCanvas();
+        }
+      }
+      if (recentWrap.classList.contains("is-open")) renderRecentMenu();
+      toast(`已从列表移出「${projItem.name || projItem.dir}」（本地文件已保留）`);
+    } catch (err) {
+      toast(err?.message || "移出项目目录失败");
+    }
+  }
+
+  function renderRecentMenu() {
+    clear(recentList);
+    const legacyCnt = docs.filter((d) => isPlaceholderCanvasTitle(d.name || "")).length;
+    const curProjName = activeProjectName();
+    const curProjDir = activeProjectDirPath();
+    const openDirTip = curProjDir
+      ? `打开项目目录：${curProjDir}`
+      : "打开当前画布项目目录";
+    const pickDirTip = curProjDir
+      ? `当前项目目录：${curProjDir}（点击选择其他目录作为画布项目）`
+      : "选择项目目录，用于存放并管理该项目的画布子目录";
+
+    // Top project bar: inline project switcher + pick new project directory button (#465).
+    const projToggleBtn = el("button", {
+      type: "button",
+      class: "pc-recent-proj-toggle" + (projectState.switcherOpen ? " is-open" : ""),
+      title: curProjDir ? `${curProjName}\n${curProjDir}\n点击展开或切换最近项目` : `${curProjName}（点击切换最近项目）`,
+      "aria-expanded": String(Boolean(projectState.switcherOpen)),
+      onClick: (ev) => {
+        ev.stopPropagation();
+        projectState.switcherOpen = !projectState.switcherOpen;
+        renderRecentMenu();
+      },
+    },
+      pcIcon("folder", 14),
+      el("span", { class: "pc-recent-proj-name" }, curProjName),
+      pcIcon("chevronDown", 12)
+    );
+
+    const pickDirBtn = el("button", {
+      type: "button",
+      class: "pc-recent-dir-btn",
+      role: "menuitem",
+      title: pickDirTip,
+      onClick: (ev) => {
+        ev.stopPropagation();
+        void pickCanvasProjectDirectory();
+      },
+    }, "选择项目目录");
+
+    recentList.appendChild(el("div", { class: "pc-recent-proj-bar" }, projToggleBtn, pickDirBtn));
+
+    // Inline collapsible recent projects list (no nested floating popovers).
+    if (projectState.switcherOpen) {
+      const projItems = projectState.items.length
+        ? projectState.items
+        : [projectState.active].filter(Boolean);
+      const projListEl = el("div", { class: "pc-recent-proj-list", role: "group", "aria-label": "最近项目目录" });
+      projItems.forEach((p) => {
+        const isAct = Boolean(p.active);
+        const isMissing = !p.isDefault && !p.exists;
+        const subHint = isMissing ? "路径已失效" : shortenPathHint(p.dir);
+        const itemBtn = el("button", {
+          type: "button",
+          class: "pc-recent-proj-item" + (isAct ? " is-active" : "") + (isMissing ? " is-missing" : ""),
+          disabled: isMissing && !isAct,
+          title: p.dir || p.name,
+          onClick: (ev) => {
+            ev.stopPropagation();
+            if (isAct) {
+              projectState.switcherOpen = false;
+              renderRecentMenu();
+              return;
+            }
+            void switchCanvasProject(p.isDefault ? "" : p.dir);
+          },
+        },
+          el("span", { class: "pc-recent-proj-check" }, isAct ? pcIcon("check", 12) : ""),
+          el("span", { class: "pc-recent-proj-meta" },
+            el("span", { class: "pc-recent-proj-title-row" },
+              el("span", { class: "pc-recent-proj-item-name" }, p.name || p.dir),
+              typeof p.canvasCount === "number" && !isMissing
+                ? el("span", { class: "pc-recent-proj-cnt" }, String(p.canvasCount))
+                : null
+            ),
+            subHint ? el("span", { class: "pc-recent-proj-path" + (isMissing ? " is-missing" : "") }, subHint) : null
+          )
+        );
+        const rmBtn = !p.isDefault
+          ? el("button", {
+              type: "button",
+              class: "pc-recent-proj-del",
+              title: `从最近项目移出「${p.name || p.dir}」（不删除本地文件）`,
+              "aria-label": `移出项目 ${p.name || p.dir}`,
+              onClick: (ev) => {
+                ev.stopPropagation();
+                void removeRecentCanvasProject(p);
+              },
+            }, pcIcon("close", 12))
+          : null;
+        projListEl.appendChild(el("div", { class: "pc-recent-proj-row" + (isAct ? " is-active" : "") }, itemBtn, rmBtn));
+      });
+      recentList.appendChild(projListEl);
+    }
+
+    // Scoped canvas header: count immediately followed by icon-only folder reveal (#461, #465).
+    recentList.appendChild(el("div", { class: "pc-recent-head" },
+      el("div", { class: "pc-recent-head-left" },
+        el("span", { class: "muted", style: { fontSize: "11px" } }, `项目画布 (${docs.length})`),
+        el("button", {
+          type: "button",
+          class: "pc-recent-open-ico",
+          role: "menuitem",
+          title: openDirTip,
+          "aria-label": "打开当前项目文件夹",
+          onClick: (ev) => {
+            ev.stopPropagation();
+            closeAllPopovers();
+            revealWorkPath({ scope: "canvas", create: true });
+          },
+        }, pcIcon("folderOpen", 14))
+      ),
+      legacyCnt > 0
+        ? el("div", { class: "pc-recent-head-right" },
+            el("button", {
+              type: "button",
+              class: "pc-link-btn",
+              style: { fontSize: "10.5px" },
+              disabled: batchRenamingLegacy,
+              title: "按画布内的实际小说/选题内容，由 AI 为历史重名模板画布自动起区分度高的短名",
+              onClick: (ev) => {
+                ev.stopPropagation();
+                void renameLegacyDuplicateCanvases();
+              },
+            }, batchRenamingLegacy ? "✨ 整理中…" : `✨ AI 命名 (${legacyCnt})`)
+          )
+        : null
+    ));
+    if (!docs.length) {
+      recentList.appendChild(el("div", { class: "pc-recent-empty" },
+        el("span", { class: "pc-recent-empty-title" }, "当前项目暂无画布"),
+        el("span", { class: "muted", style: { fontSize: "11px" } }, "点击顶栏「新建」即可在此项目下创建画布")
+      ));
+      return;
+    }
+
+    const rowsHost = el("div", { class: "pc-recent-rows" });
+    const paintRows = () => {
+      clear(rowsHost);
+      const q = recentSearchQuery.trim().toLowerCase();
+      const filtered = q
+        ? docs.filter((d) => String(d.name || d.id || "").toLowerCase().includes(q))
+        : docs;
+      if (!filtered.length) {
+        rowsHost.appendChild(el("span", { class: "muted", style: { padding: "8px", fontSize: "12px" } }, "未找到匹配画布"));
+        return;
+      }
+      filtered.forEach((d) => {
+        const isCurrent = Boolean(state.docId && state.docId === d.id);
+        const openBtn = el("button", {
+          type: "button",
+          class: "pc-recent-open",
+          role: "menuitem",
+          title: `重新打开「${d.name || d.id}」`,
+          onClick: async () => {
+            recentWrap.classList.remove("is-open");
+            recentBtn.setAttribute("aria-expanded", "false");
+            try {
+              const r = await api("GET", `/api/docs/canvas/${encodeURIComponent(d.id)}`);
+              if (r.doc) {
+                loadDocObj(r.doc);
+                renderWorkspace();
+                hydrateLoadedCanvasRuntime();
+                setTimeout(fitView, 20);
+                toast(`已打开画布「${r.doc.name || d.id}」`);
+              }
+            } catch (err) { toast(err.message || "打开画布失败"); }
+          },
+        },
+          el("div", { class: "pc-recent-title-line" },
+            el("strong", null, d.name || d.id),
+            isCurrent ? el("span", { class: "badge badge-accent", style: { fontSize: "9.5px", padding: "0 5px", flexShrink: "0" } }, "当前") : null
+          ),
+          el("small", null, formatDocTime(d.updatedAt))
+        );
+        const refactorSavedBtn = el("button", {
+          type: "button",
+          class: "pc-recent-act",
+          title: `用 AI 整改「${d.name || d.id}」工作流（无损补接节点/调整配置）`,
+          "aria-label": `AI 整改画布 ${d.name || d.id}`,
+          onClick: async (ev) => {
+            ev.stopPropagation();
+            recentWrap.classList.remove("is-open");
+            recentBtn.setAttribute("aria-expanded", "false");
+            if (!isCurrent) {
+              await openCanvasDocById(d.id);
+            }
+            canvasArchitect.openOnboardingDialog({ fresh: false });
+          },
+        }, "🛠");
+        const renameBtn = el("button", {
+          type: "button",
+          class: "pc-recent-act",
+          title: `重命名「${d.name || d.id}」`,
+          "aria-label": `重命名画布 ${d.name || d.id}`,
+          onClick: (ev) => {
+            ev.stopPropagation();
+            openRenameSavedCanvasModal(d);
+          },
+        }, "✏️");
+        const delBtn = el("button", {
+          type: "button",
+          class: "pc-recent-del",
+          title: `删除画布「${d.name || d.id}」`,
+          "aria-label": `删除画布 ${d.name || d.id}`,
+          onClick: (ev) => {
+            ev.stopPropagation();
+            confirmDeleteSavedCanvas(d);
+          },
+        }, pcIcon("trash", 14));
+        const rowActs = el("div", { class: "pc-recent-row-acts" }, refactorSavedBtn, renameBtn, delBtn);
+        rowsHost.appendChild(el("div", { class: "pc-recent-row" + (isCurrent ? " is-active" : "") }, openBtn, rowActs));
+      });
+    };
+
+    if (docs.length >= 5) {
+      const searchIn = el("input", {
+        type: "search",
+        class: "input pc-recent-search",
+        value: recentSearchQuery,
+        placeholder: "搜索已保存画布名称…",
+        onClick: (ev) => ev.stopPropagation(),
+      });
+      searchIn.addEventListener("input", () => {
+        recentSearchQuery = searchIn.value;
+        paintRows();
+      });
+      recentList.appendChild(searchIn);
+    }
+    paintRows();
+    recentList.appendChild(rowsHost);
+  }
+
+  function resolveCanvasOutputTarget() {
+    if (state.outputRelDir) return { relDir: state.outputRelDir, scope: "canvas", create: true };
+    if (state.outputDir) return { path: state.outputDir };
+    const outRun = (state.graph?.nodes || [])
+      .filter((n) => n.type === "output" && n.runId)
+      .map((n) => state.runsById.get(n.runId))
+      .find((r) => r?.id);
+    if (outRun?.id) return { runId: outRun.id };
+    if (state.activeRun?.id) return { runId: state.activeRun.id };
+    return { scope: "canvas", create: true };
+  }
+
+  const newCanvasBtn = el("button", {
+    type: "button",
+    class: "pc-ghost-btn pc-new-btn",
+    title: "新建画布（进入模板与 AI 共创初始页）",
+    onClick: () => {
+      closeAllPopovers();
+      newCanvas();
+    },
+  }, pcIcon("canvasNew", 14), el("span", null, "新建"));
+
+  const assistantBtn = el("button", {
+    type: "button",
+    class: "pc-ghost-btn pc-ai-btn",
+    title: "唤起 AI 工作流共创与无损整改向导（支持为当前画布补接节点、修改连线与参数）",
+    onClick: () => {
+      if (state.onboardingActive && state.graph?.nodes?.length > 0) {
+        state.onboardingActive = false;
+        renderWorkspace();
+        return;
+      }
+      canvasArchitect.openOnboardingDialog({ fresh: false });
+    },
+  }, pcIcon("sparkles", 14), el("span", null, "AI 改流程"));
+
+  const resultsLabelEl = el("span", null, "批跑进度");
+  const resultsDotEl = el("span", { class: "pc-results-dot", hidden: true });
+  const resultsBtn = el("button", {
+    type: "button",
+    class: "pc-ghost-btn",
+    hidden: true,
+    title: "打开或收起右侧批跑进度面板",
+    "aria-expanded": "false",
+    onClick: () => {
+      state.activePanel = state.activePanel === "batch" ? "" : "batch";
+      renderDrawer();
+    },
+  }, pcIcon("panelRight", 14), resultsLabelEl, resultsDotEl);
+
+  const runAllLabelEl = el("span", null, "运行生成");
+  const runAllBtn = el("button", {
+    type: "button",
+    class: "btn btn-sm btn-primary pc-run-btn pc-dock-run-btn",
+    onClick: () => runAllOutputs(),
+  }, pcIcon("play", 13), runAllLabelEl);
+
+  function applyXhsBatchFactoryTemplate() {
+    const tpl = builtins.find((t) => t.id === "tpl_xhs_batch_factory") || builtins[0];
+    if (!tpl) {
+      toast("未找到小红书批量工厂模板，请通过底部「添加节点」添加博主身份与选题节点");
+      return;
+    }
+    const data = typeof tpl.data === "string" ? JSON.parse(tpl.data) : (tpl.data || tpl);
+    state.docId = "";
+    resetCanvasRuntimeScope();
+    state.projectDir = projectState.active && !projectState.active.isDefault ? String(projectState.active.dir || "").trim() : "";
+    state.outputRelDir = "";
+    state.outputDir = "";
+    state.executed = false;
+    state.name = tpl.name;
+    state.nameManual = false;
+    state.autoTitlePromptSig = "";
+    state.fallbackStyle = "";
+    state.onboardingActive = false;
+    state.materializing = false;
+    state.graph = randomizeTemplateStyles(normalizeGraphData(data, catalog, recipes), catalog);
+    state.view = "free";
+    if (state.activePanel === "assistant") state.activePanel = "";
+    recordEdit(true);
+    setTimeout(fitView, 20);
+    toast("已载入「小红书批量内容工厂」：先在左侧填写/选择博主身份，再点击 AI 批量出题");
+  }
+
+  function applyNovelPromoTemplate() {
+    const tpl = builtins.find((t) => t.id === "tpl_novel_promo_studio");
+    if (!tpl) {
+      toast("未找到小说推文模板，可通过底部「添加节点」添加小说原作与角色场景设定节点");
+      return;
+    }
+    const data = typeof tpl.data === "string" ? JSON.parse(tpl.data) : (tpl.data || tpl);
+    state.docId = "";
+    resetCanvasRuntimeScope();
+    state.projectDir = projectState.active && !projectState.active.isDefault ? String(projectState.active.dir || "").trim() : "";
+    state.outputRelDir = "";
+    state.outputDir = "";
+    state.executed = false;
+    state.name = tpl.name;
+    state.nameManual = false;
+    state.autoTitlePromptSig = "";
+    state.fallbackStyle = "";
+    state.onboardingActive = false;
+    state.materializing = false;
+    state.graph = randomizeTemplateStyles(normalizeGraphData(data, catalog, recipes), catalog);
+    state.view = "free";
+    if (state.activePanel === "assistant") state.activePanel = "";
+    recordEdit(true);
+    setTimeout(fitView, 20);
+    toast("已载入「小说推文工坊」：小说导入与管理 → 本章分集拆解 → 角色与场景设定 → 漫剧分镜出图");
+  }
+
+  const novelProjectSlot = el("div", { class: "pc-novel-proj-slot", hidden: true });
+
+  const headerBar = el("header", { class: "pc-header" },
+    el("div", { class: "pc-header-left", role: "toolbar", "aria-label": "画布文档" },
+      recentWrap,
+      newCanvasBtn,
+      el("span", { class: "pc-header-sep", "aria-hidden": "true" }),
+      titleWrap
+    ),
+    el("div", { class: "pc-header-center" },
+      novelProjectSlot
+    ),
+    el("div", { class: "pc-header-right" },
+      assistantBtn,
+      resultsBtn
+    )
+  );
+
+  // ==================== Bottom Floating Dock, Zoom Pill & Help FAB (#459) ====================
+  const dockAddMenu = el("div", { class: "pc-dock-add-menu", role: "menu", "aria-label": "快速添加节点" });
+  const dockAddBtn = el("button", {
+    type: "button",
+    class: "pc-dock-btn pc-dock-add-btn",
+    title: "添加画布节点（也支持右键空白、从圆点拖线或直接 Ctrl+V 粘贴参考图）",
+    "aria-expanded": "false",
+    onClick: (e) => {
+      e.stopPropagation();
+      const open = !dockAddWrap.classList.contains("is-open");
+      closeAllPopovers(open ? dockAddWrap : null);
+      if (open) renderDockAddMenu();
+      dockAddWrap.classList.toggle("is-open", open);
+      dockAddBtn.setAttribute("aria-expanded", String(open));
+    },
+  }, pcIcon("plus", 14), el("span", null, "添加节点"));
+  const dockAddWrap = el("div", { class: "pc-dock-add-wrap" }, dockAddBtn, dockAddMenu);
+
+  function quickNodeEntriesForCurrentFlavor() {
+    const flavor = inferActiveCanvasFlavor();
+    if (flavor === "novel") {
+      return [
+        { type: "novel_book", label: "📚 小说导入与管理", hint: "导入全书 / 管理书库与章节" },
+        { type: "novel_source", label: "📖 本章原文与分集", hint: "拆解本章推文分集大纲" },
+        { type: "novel_bible", label: "🎭 角色与场景设定", hint: "人物/道具/场景定妆锁脸" },
+        { type: "novel_director", label: "🎬 漫画推文导演台", hint: "分镜脚本与整集出图" },
+        { type: "novel_video", label: "🎞️ 漫剧视频合成", hint: "多角色配音与 9:16 动态漫" },
+        { type: "reference", label: "🖼️ 参考图", hint: "挂载统一角色或风格参考图" },
+      ];
+    }
+    if (flavor === "xhs") {
+      return [
+        { type: "persona", label: "🪪 博主身份", hint: "设定账号人设、受众与口吻" },
+        { type: "topics", label: "📋 批量选题", hint: "AI 出题或导入 .txt 选题清单" },
+        { type: "batch_runner", label: "🔁 轮询出图 + 文案", hint: "小红书批量生产与断点续跑" },
+        { type: "reference", label: "🖼️ 参考图", hint: "挂载统一角色或构图参考图" },
+        { type: "copy", label: "📝 文案生成", hint: "同步配置标题、正文与标签" },
+      ];
+    }
+    return [
+      { type: "parameters", label: "🎛️ 出图参数卡", hint: "编辑主题、画风、图型与比例" },
+      { type: "reference", label: "🖼️ 参考图", hint: "多图挂载（也支持 Ctrl+V 粘贴）" },
+      { type: "output", label: "🚀 批量出图", hint: "设置模型、分辨率与每组张数" },
+      { type: "copy", label: "📝 文案生成", hint: "同步生成小红书/公众号/抖音配文" },
+      { type: "post", label: "📕 笔记节点", hint: "汇聚图与文案，手机预览导出" },
+      { type: "combine", label: "🔀 参数组合", hint: "汇聚多条上游参数与参考图" },
+    ];
+  }
+
+  function renderDockAddMenu() {
+    clear(dockAddMenu);
+    const entries = quickNodeEntriesForCurrentFlavor();
+    dockAddMenu.appendChild(el("div", { class: "pc-ctx-head" }, "快速添加常用节点"));
+    entries.forEach((it) => {
+      dockAddMenu.appendChild(el("button", {
+        type: "button",
+        role: "menuitem",
+        onClick: (ev) => {
+          ev.stopPropagation();
+          closeAllPopovers();
+          addNodeOfType(it.type);
+        },
+      },
+        el("span", null, it.label),
+        it.hint ? el("small", { class: "muted", style: { fontSize: "10.5px" } }, it.hint) : null
+      ));
+    });
+    dockAddMenu.appendChild(el("div", { class: "pc-ctx-sep", role: "separator" }));
+    dockAddMenu.appendChild(el("button", {
+      type: "button",
+      role: "menuitem",
+      class: "pc-dock-browse-all",
+      onClick: (ev) => {
+        ev.stopPropagation();
+        closeAllPopovers();
+        openAddNodeDialog();
+      },
+    }, el("span", null, "浏览全部 21 种节点…"), el("small", { class: "muted", style: { fontSize: "10.5px" } }, "搜索")));
+  }
+
+  const undoBtn = el("button", {
+    type: "button",
+    class: "pc-dock-btn",
+    title: "撤销 (Ctrl+Z)",
+    "aria-label": "撤销",
+    onClick: undo,
+  }, pcIcon("undo", 15));
+  const redoBtn = el("button", {
+    type: "button",
+    class: "pc-dock-btn",
+    title: "重做 (Ctrl+Y)",
+    "aria-label": "重做",
+    onClick: redo,
+  }, pcIcon("redo", 15));
+  const autoLayoutBtn = el("button", {
+    type: "button",
+    class: "pc-dock-btn",
+    title: "按连线层级自动整理节点位置",
+    "aria-label": "自动整理节点",
+    onClick: autoLayoutNodes,
+  }, pcIcon("layout", 15));
+
+  function applyCanvasTextModel(val) {
+    const clean = String(val || "").trim();
+    state.assistantModelRef = clean;
+    writeModelPref("canvas", "text", clean);
+    (state.graph?.nodes || []).forEach((n) => {
+      if (n.type === "copy" || n.type === "topics" || n.type === "novel_source") {
+        n.modelRef = clean;
+      } else if (n.type === "batch_runner" || n.type === "novel_director") {
+        n.copyModelRef = clean;
+      }
+    });
+    recordEdit(false);
+  }
+
+  function applyCanvasImageModel(val) {
+    const clean = String(val || "").trim();
+    state.modelRef = clean;
+    writeModelPref("canvas", "image", clean);
+    (state.graph?.nodes || []).forEach((n) => {
+      if (n.type === "output" || n.type === "batch_runner" || n.type === "novel_director") {
+        n.modelRef = clean;
+      } else if (n.type === "novel_bible") {
+        n.imageModelRef = "";
+      }
+    });
+    recordEdit(true);
+  }
+
+  const initDockTextModel = state.assistantModelRef || readModelPref("canvas", "text") || modRes.sceneModels?.canvas || modRes.defaultTextModel || "";
+  const dockTextPicker = createTextModelPicker(
+    modRes,
+    initDockTextModel,
+    "canvas",
+    (val) => applyCanvasTextModel(val),
+    { className: "pc-dock-text-trigger", ariaLabel: "选择多模态/文字模型" }
+  );
+  const dockTextModelWrap = el("div", {
+    class: "pc-dock-model-pill pc-dock-text-pill",
+    title: "多模态 / 文字模型（用于拆解、分镜、文案与助手）",
+  },
+    el("span", { class: "pc-dock-model-tag" }, "多模态"),
+    dockTextPicker.el
+  );
+
+  const initDockImgModel = state.modelRef || readModelPref("canvas", "image") || modRes.defaultModel || "";
+  const dockImgSelect = buildGroupedModelSelect(modRes, initDockImgModel);
+  dockImgSelect.className = "pc-dock-img-select";
+  dockImgSelect.setAttribute("aria-label", "选择生图模型");
+  dockImgSelect.addEventListener("change", () => applyCanvasImageModel(dockImgSelect.value));
+  const dockImgModelWrap = el("label", {
+    class: "pc-dock-model-pill pc-dock-img-pill",
+    title: "生图模型（用于画布所有出图与角色定妆）",
+  },
+    pcIcon("image", 13),
+    dockImgSelect
+  );
+
+  function syncBottomDockModels() {
+    const curText = state.assistantModelRef || readModelPref("canvas", "text") || modRes.sceneModels?.canvas || modRes.defaultTextModel || "";
+    if (curText && typeof dockTextPicker.setValue === "function") {
+      dockTextPicker.setValue(curText);
+    }
+    const curImg = state.modelRef || readModelPref("canvas", "image") || modRes.defaultModel || "";
+    if (curImg && dockImgSelect.value !== curImg) {
+      const hasOpt = Array.from(dockImgSelect.options || []).some((o) => o.value === curImg);
+      if (hasOpt) dockImgSelect.value = curImg;
+    }
+  }
+
+  const bottomDock = el("div", { class: "pc-bottom-dock", role: "toolbar", "aria-label": "画布工具与模型" },
+    dockAddWrap,
+    el("span", { class: "pc-dock-sep", "aria-hidden": "true" }),
+    undoBtn,
+    redoBtn,
+    autoLayoutBtn,
+    el("span", { class: "pc-dock-sep", "aria-hidden": "true" }),
+    el("div", { class: "pc-dock-models" }, dockTextModelWrap, dockImgModelWrap),
+    el("span", { class: "pc-dock-sep", "aria-hidden": "true" }),
+    runAllBtn
+  );
+
+  const zoomOutBtn = el("button", {
+    type: "button",
+    class: "pc-zoom-btn",
+    title: "缩小画布",
+    "aria-label": "缩小画布",
+    onClick: () => { state.scale = Math.max(0.45, +(state.scale * 0.88).toFixed(2)); applyTransform(); },
+  }, pcIcon("minus", 13));
+  const zoomResetBtn = el("button", {
+    type: "button",
+    class: "pc-zoom-btn pc-zoom-pct",
+    title: "重置为 100%",
+    onClick: () => { state.panX = 0; state.panY = 0; state.scale = 1; applyTransform(); },
+  }, "100%");
+  const zoomInBtn = el("button", {
+    type: "button",
+    class: "pc-zoom-btn",
+    title: "放大画布",
+    "aria-label": "放大画布",
+    onClick: () => { state.scale = Math.min(1.8, +(state.scale * 1.14).toFixed(2)); applyTransform(); },
+  }, pcIcon("plus", 13));
+  const fitViewBtn = el("button", {
+    type: "button",
+    class: "pc-zoom-btn",
+    title: "适配全画布视野",
+    "aria-label": "适配全画布视野",
+    onClick: fitView,
+  }, pcIcon("fit", 14));
+
+  const zoomPill = el("div", { class: "pc-zoom-pill", role: "group", "aria-label": "画布缩放" },
+    zoomOutBtn,
+    zoomResetBtn,
+    zoomInBtn,
+    el("span", { class: "pc-dock-sep", "aria-hidden": "true" }),
+    fitViewBtn
+  );
+
+  const helpPopover = el("div", { class: "pc-help-popover", role: "dialog", "aria-label": "画布快捷操作说明" },
+    el("div", { class: "pc-help-title" }, "画布操作与快捷键"),
+    el("ul", { class: "pc-help-list" },
+      el("li", null, el("strong", null, "拖线新建 / 连线"), el("span", null, "从节点圆点拖到空白处松手可快速新建并接入，拖到目标圆点直接连线")),
+      el("li", null, el("strong", null, "右键空白处"), el("span", null, "就地添加当前流程常用节点或整理排布")),
+      el("li", null, el("strong", null, "Ctrl+V / 拖入图片"), el("span", null, "直接创建参考图节点")),
+      el("li", null, el("strong", null, "Ctrl+S / Ctrl+Z / Ctrl+Y"), el("span", null, "保存画布、撤销、重做")),
+      el("li", null, el("strong", null, "滚轮 / 拖拽空白"), el("span", null, "平移画布（按住 Ctrl 滚轮缩放）"))
+    )
+  );
+  const helpBtn = el("button", {
+    type: "button",
+    class: "pc-help-btn",
+    title: "画布操作与快捷键说明",
+    "aria-label": "画布操作与快捷键说明",
+    "aria-expanded": "false",
+    onClick: (e) => {
+      e.stopPropagation();
+      const open = !helpWrap.classList.contains("is-open");
+      closeAllPopovers(open ? helpWrap : null);
+      helpWrap.classList.toggle("is-open", open);
+      helpBtn.setAttribute("aria-expanded", String(open));
+    },
+  }, pcIcon("help", 15));
+  const helpWrap = el("div", { class: "pc-help-wrap" }, helpBtn, helpPopover);
+
+  const edgeActionsBar = el("div", { class: "pc-edge-actions", hidden: true },
+    el("span", null, "已选中连线"),
+    el("button", { type: "button", class: "btn btn-sm btn-primary", onClick: deleteSelectedEdge }, "删除连线"),
+    el("button", { type: "button", class: "btn btn-sm", onClick: () => { state.selectedEdgeId = ""; drawEdges(); } }, "取消")
+  );
+
+  const dropOverlay = el("div", { class: "pc-drop-overlay hidden", "aria-hidden": "true" },
+    el("div", { class: "pc-drop-overlay-card" },
+      el("span", { style: { fontSize: "24px" } }, "🖼️"),
+      el("strong", null, "松开鼠标，立即创建「参考图」节点"),
+      el("span", { class: "muted", style: { fontSize: "12px" } }, "支持单张或多张本地图片直接拖入画布")
+    )
+  );
+
+  const ctxMenuEl = el("div", { class: "pc-ctx-menu", role: "menu", "aria-label": "画布快捷操作", hidden: true });
+  let ctxWorldPos = { x: 80, y: 80 };
+  let ctxMenuOpenedAt = 0;
+  let pendingWirePreview = null; // { nodeId, direction: "out"|"in", curX, curY }
+  function closeCtxMenu() {
+    ctxMenuEl.hidden = true;
+    if (pendingWirePreview) {
+      pendingWirePreview = null;
+      drawEdges();
+      updatePortsHighlight();
+    }
+  }
+  function positionCtxMenu(clientX, clientY) {
+    ctxMenuEl.hidden = false;
+    ctxMenuOpenedAt = Date.now();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const mw = ctxMenuEl.offsetWidth || 240;
+    const mh = ctxMenuEl.offsetHeight || 240;
+    ctxMenuEl.style.left = `${Math.max(8, Math.min(clientX, vw - mw - 8))}px`;
+    ctxMenuEl.style.top = `${Math.max(8, Math.min(clientY, vh - mh - 8))}px`;
+    ctxMenuEl.querySelector("button")?.focus();
+  }
+  function nodeShortName(n) {
+    if (!n) return "节点";
+    if (n.type === "reference") return n.title || "参考图";
+    if (n.type === "parameters") return "出图参数";
+    if (n.type === "parameter") return PARAM_LABELS[n.parameter] || "单项参数";
+    if (n.type === "combine") return "参数组合";
+    if (n.type === "output") return "批量出图";
+    if (n.type === "copy") return n.title || "文案生成";
+    if (n.type === "post") return n.title || "笔记";
+    if (n.type === "persona") return n.title || "博主身份";
+    if (n.type === "topics") return n.title || "批量选题";
+    if (n.type === "batch_runner") return n.title || "轮询出图+文";
+    if (n.type === "novel_book") return n.title || "小说导入与管理";
+    if (n.type === "novel_source") return n.title || "本章原文与分集";
+    if (n.type === "novel_bible") return n.title || "角色与场景设定";
+    if (n.type === "novel_director") return n.title || "漫画推文导演台";
+    if (n.type === "novel_video") return n.title || "漫剧视频合成";
+    return n.type;
+  }
+  function compatibleCreateEntriesForWire(sourceNode, direction) {
+    if (!sourceNode) return [];
+    const t = sourceNode.type;
+    if (direction === "out") {
+      if (t === "parameters" || t === "reference" || t === "parameter" || t === "combine") {
+        const list = [
+          { type: "output", label: "🚀 批量出图（输出节点）", hint: "设置模型/分辨率并生图", recommended: true },
+          { type: "copy", label: "📝 文案生成", hint: "同步生成小红书/公众号/抖音配文" },
+          { type: "combine", label: "🔀 参数组合", hint: "汇聚多条参数与参考图连线" },
+          { type: "batch_runner", label: "🔁 轮询出图+文", hint: "小红书批量流水线生产" },
+        ];
+        return t === "combine" ? [list[0], list[1], list[3], list[2]] : list;
+      }
+      if (t === "output") {
+        return [
+          { type: "post", label: "📕 笔记节点", hint: "汇聚出图与文案 → 手机预览/导出", recommended: true },
+        ];
+      }
+      if (t === "copy") {
+        return [
+          { type: "post", label: "📕 笔记节点", hint: "汇聚出图与文案 → 手机预览/导出", recommended: true },
+          { type: "batch_runner", label: "🔁 轮询出图+文", hint: "把文案配置接入批量流水线" },
+        ];
+      }
+      if (t === "persona") {
+        return [
+          { type: "topics", label: "📋 批量选题", hint: "AI 按博主身份批量出选题", recommended: true },
+          { type: "batch_runner", label: "🔁 轮询出图+文", hint: "直接连入批量出图+配文工厂" },
+        ];
+      }
+      if (t === "topics") {
+        return [
+          { type: "batch_runner", label: "🔁 轮询出图+文", hint: "逐篇出图+配文并支持断点续跑", recommended: true },
+        ];
+      }
+      if (t === "novel_book") {
+        return [
+          { type: "novel_source", label: "📖 本章原文与分集", hint: "将当前选段推送到本章进行拆解", recommended: true },
+        ];
+      }
+      if (t === "novel_source") {
+        return [
+          { type: "novel_bible", label: "🎭 角色与场景设定", hint: "提取并锁定人物/道具/场景定妆", recommended: true },
+          { type: "novel_director", label: "🎬 漫画推文导演台", hint: "直接提供分集推文大纲" },
+        ];
+      }
+      if (t === "novel_bible") {
+        return [
+          { type: "novel_director", label: "🎬 漫画推文导演台", hint: "按镜注入在场参考图与锚点词", recommended: true },
+        ];
+      }
+      if (t === "novel_director") {
+        return [
+          { type: "novel_video", label: "🎞️ 漫剧视频合成", hint: "火山多角色 TTS + 分格导览 9:16 动态漫成片", recommended: true },
+        ];
+      }
+      return [];
+    }
+    if (t === "output" || t === "copy") {
+      return [
+        { type: "parameters", label: "🎛️ 出图参数", hint: "编辑主题、画风、图型与比例", recommended: true },
+        { type: "reference", label: "🖼️ 参考图", hint: "挂载角色/构图/画风参考图" },
+        { type: "combine", label: "🔀 参数组合", hint: "汇聚多条上游参数与参考图" },
+      ];
+    }
+    if (t === "combine") {
+      return [
+        { type: "parameters", label: "🎛️ 出图参数", hint: "整套主题/画风/图型参数卡", recommended: true },
+        { type: "reference", label: "🖼️ 参考图", hint: "挂载角色/构图/画风参考图" },
+        { type: "parameter", parameter: "style1", label: "🎨 画风方案（单项）", hint: "单独挂一组候选画风对比" },
+        { type: "parameter", parameter: "prompt", label: "✏️ 主题（单项）", hint: "单独挂一组候选画面主题" },
+      ];
+    }
+    if (t === "post") {
+      const hasCopy = state.graph.edges.some((e) => e.to === sourceNode.id && state.graph.nodes.find((n) => n.id === e.from)?.type === "copy");
+      return [
+        { type: "output", label: "🚀 批量出图（输出节点）", hint: "提供笔记配图来源", recommended: true },
+        ...(!hasCopy ? [{ type: "copy", label: "📝 文案生成", hint: "提供笔记标题、正文与标签" }] : []),
+      ];
+    }
+    if (t === "topics") {
+      return [
+        { type: "persona", label: "🪪 博主身份", hint: "设定账号人设、受众与口吻", recommended: true },
+      ];
+    }
+      if (t === "batch_runner") {
+      return [
+        { type: "topics", label: "📋 批量选题", hint: "提供批量选题清单", recommended: true },
+        { type: "persona", label: "🪪 博主身份", hint: "绑定博主身份设定" },
+        { type: "parameters", label: "🎛️ 出图参数", hint: "注入画风/图型/比例参数" },
+        { type: "reference", label: "🖼️ 参考图", hint: "挂载统一角色或风格参考图" },
+        { type: "copy", label: "📝 文案生成", hint: "同步文案平台与口吻配置" },
+      ];
+    }
+    if (t === "novel_source") {
+      return [
+        { type: "novel_book", label: "📚 小说导入与管理", hint: "导入全本小说、管理书库与连载章节", recommended: true },
+      ];
+    }
+    if (t === "novel_bible") {
+      return [
+        { type: "novel_source", label: "📖 本章原文与分集", hint: "提供本章正文并一键拆解设定", recommended: true },
+      ];
+    }
+    if (t === "novel_director") {
+      return [
+        { type: "novel_bible", label: "🎭 角色与场景设定", hint: "绑定人物/道具/场景一致性设定", recommended: true },
+        { type: "novel_source", label: "📖 小说原作与分集", hint: "提供推文分集大纲与原著细纲", recommended: true },
+        { type: "reference", label: "🖼️ 参考图", hint: "附加全局画风或角色参考图" },
+        { type: "copy", label: "📝 文案生成", hint: "自定义推文导读文案要求" },
+      ];
+    }
+    if (t === "novel_video") {
+      return [
+        { type: "novel_director", label: "🎬 漫画推文导演台", hint: "提供分集漫剧成图与角色定妆", recommended: true },
+      ];
+    }
+    return [];
+  }
+
+  function openWireConnectMenu(sourceNode, direction, clientX, clientY, worldX, worldY) {
+    const createItems = compatibleCreateEntriesForWire(sourceNode, direction);
+    const existingTargets = state.graph.nodes.filter((other) => (
+      other.id !== sourceNode.id
+      && (direction === "out" ? !canConnect(sourceNode.id, other.id) : !canConnect(other.id, sourceNode.id))
+    ));
+    if (!createItems.length && !existingTargets.length) {
+      pendingWirePreview = null;
+      drawEdges();
+      updatePortsHighlight();
+      return;
+    }
+    pendingWirePreview = { nodeId: sourceNode.id, direction, curX: worldX, curY: worldY };
+    drawEdges();
+    updatePortsHighlight();
+
+    clear(ctxMenuEl);
+    ctxMenuEl.appendChild(el("div", { class: "pc-ctx-head" },
+      direction === "out"
+        ? `从「${nodeShortName(sourceNode)}」接入下游节点`
+        : `为「${nodeShortName(sourceNode)}」接入上游节点`
+    ));
+
+    createItems.forEach((it) => {
+      ctxMenuEl.appendChild(el("button", {
+        type: "button",
+        role: "menuitem",
+        class: it.recommended ? "is-recommended" : "",
+        onClick: () => {
+          const dropPos = direction === "out"
+            ? { x: Math.max(16, Math.round(worldX)), y: Math.max(16, Math.round(worldY - 54)) }
+            : { x: Math.max(16, Math.round(worldX - defaultNodeWidth(it.type))), y: Math.max(16, Math.round(worldY - 54)) };
+          pendingWirePreview = null;
+          ctxMenuEl.hidden = true;
+          const created = addNodeOfType(it.type, it.parameter || "", dropPos, { skipRecord: true });
+          if (created) {
+            const fromId = direction === "out" ? sourceNode.id : created.id;
+            const toId = direction === "out" ? created.id : sourceNode.id;
+            if (!canConnect(fromId, toId)) {
+              state.graph.edges.push({ id: uid("edge"), from: fromId, to: toId });
+              novelPromo?.syncBookPipelineDownstream?.();
+            }
+          }
+          recordEdit(true);
+        },
+      },
+        el("span", null, it.label, it.recommended ? el("span", { class: "pc-ctx-rec-tag" }, "推荐") : null),
+        it.hint ? el("small", { class: "muted", style: { fontSize: "10.5px" } }, it.hint) : null
+      ));
+    });
+
+    if (existingTargets.length) {
+      if (createItems.length) {
+        ctxMenuEl.appendChild(el("div", { class: "pc-ctx-sep", role: "separator" }));
+      }
+      ctxMenuEl.appendChild(el("div", { class: "pc-ctx-subhead" }, "🔗 连接到画布已有节点"));
+      existingTargets.slice(0, 5).forEach((target) => {
+        ctxMenuEl.appendChild(el("button", {
+          type: "button",
+          role: "menuitem",
+          onClick: () => {
+            pendingWirePreview = null;
+            ctxMenuEl.hidden = true;
+            const fromId = direction === "out" ? sourceNode.id : target.id;
+            const toId = direction === "out" ? target.id : sourceNode.id;
+            const err = canConnect(fromId, toId);
+            if (err) {
+              toast(err);
+              drawEdges();
+              updatePortsHighlight();
+              return;
+            }
+            state.graph.edges.push({ id: uid("edge"), from: fromId, to: toId });
+            novelPromo?.syncBookPipelineDownstream?.();
+            recordEdit(true);
+          },
+        }, el("span", null, `🔗 ${nodeShortName(target)}`), el("small", { class: "muted", style: { fontSize: "10.5px" } }, "已有节点")));
+      });
+    }
+
+    positionCtxMenu(clientX, clientY);
+  }
+
+  function closeAllPopovers(except = null) {
+    if (except !== recentWrap) {
+      recentWrap.classList.remove("is-open");
+      recentBtn.setAttribute("aria-expanded", "false");
+      projectState.switcherOpen = false;
+    }
+    if (except !== dockAddWrap) {
+      dockAddWrap.classList.remove("is-open");
+      dockAddBtn.setAttribute("aria-expanded", "false");
+    }
+    if (except !== helpWrap) {
+      helpWrap.classList.remove("is-open");
+      helpBtn.setAttribute("aria-expanded", "false");
+    }
+    if (except !== ctxMenuEl && !ctxMenuEl.hidden) {
+      closeCtxMenu();
+    }
+  }
+
+  function openCtxMenu(clientX, clientY, worldX, worldY) {
+    closeAllPopovers(ctxMenuEl);
+    pendingWirePreview = null;
+    ctxWorldPos = { x: Math.max(16, Math.round(worldX)), y: Math.max(16, Math.round(worldY)) };
+    clear(ctxMenuEl);
+    const entries = quickNodeEntriesForCurrentFlavor();
+    ctxMenuEl.appendChild(el("div", { class: "pc-ctx-head" }, "在此处添加节点"));
+    entries.forEach((it) => {
+      ctxMenuEl.appendChild(el("button", {
+        type: "button",
+        role: "menuitem",
+        onClick: () => { closeCtxMenu(); addNodeOfType(it.type, "", ctxWorldPos); },
+      }, el("span", null, it.label), it.hint ? el("small", { class: "muted", style: { fontSize: "10.5px" } }, it.hint) : null));
+    });
+    ctxMenuEl.appendChild(el("div", { class: "pc-ctx-sep", role: "separator" }));
+    ctxMenuEl.appendChild(el("button", {
+      type: "button",
+      role: "menuitem",
+      onClick: () => { closeCtxMenu(); openAddNodeDialog(); },
+    }, el("span", null, "浏览全部 21 种节点…"), el("small", { class: "muted", style: { fontSize: "10.5px" } }, "搜索")));
+    ctxMenuEl.appendChild(el("div", { class: "pc-ctx-sep", role: "separator" }));
+    ctxMenuEl.appendChild(el("button", {
+      type: "button",
+      role: "menuitem",
+      onClick: () => { closeCtxMenu(); autoLayoutNodes(); },
+    }, el("span", null, "自动整理节点排布")));
+    ctxMenuEl.appendChild(el("button", {
+      type: "button",
+      role: "menuitem",
+      onClick: () => { closeCtxMenu(); fitView(); },
+    }, el("span", null, "适配全画布视野")));
+    positionCtxMenu(clientX, clientY);
+  }
+
+  // ==================== Canvas Board & World ====================
+  const svgNS = "http://www.w3.org/2000/svg";
+  const edgeSvg = document.createElementNS(svgNS, "svg");
+  edgeSvg.setAttribute("class", "pc-edges");
+  const nodesLayer = el("div");
+  const world = el("div", { class: "pc-world" }, edgeSvg, nodesLayer);
+  const scrollBoard = el("div", { class: "pc-scroll", tabindex: "0", "aria-label": "参数节点画布" }, world);
+
+  // Right Drawer with integrated tabs & output-dir shortcut (#459)
+  const drawerTitle = el("h2", null, "出图结果");
+  const drawerTabsBar = el("div", { class: "pc-drawer-tabs", role: "tablist", "aria-label": "结果面板视图" });
+  const drawerBody = el("div", { class: "pc-drawer-body" });
+  const drawerDirBtn = el("button", {
+    type: "button",
+    class: "icon-btn",
+    title: "打开当前工作流的本地图片存放目录",
+    "aria-label": "打开输出目录",
+    onClick: () => revealWorkPath(resolveCanvasOutputTarget()),
+  }, pcIcon("folderOpen", 14));
+  const drawerEl = el("aside", { class: "pc-drawer", hidden: true },
+    el("div", { class: "pc-drawer-header" },
+      drawerTitle,
+      el("div", { class: "pc-drawer-head-acts" },
+        drawerDirBtn,
+        el("button", { type: "button", class: "icon-btn", "aria-label": "收起面板", onClick: () => { state.activePanel = ""; renderDrawer(); } }, "✕")
+      )
+    ),
+    drawerTabsBar,
+    drawerBody
+  );
+
+  const recoverableBanner = el("div", { class: "pc-xhs-recover-banner", hidden: true, role: "status" });
+
+  const xhsBatch = createXhsBatchController({
+    state,
+    ctx,
+    catalog,
+    modRes,
+    recordEdit: (...args) => recordEdit(...args),
+    renderWorkspace: () => renderWorkspace(),
+    renderDrawer: () => renderDrawer(),
+    saveCanvas: (...args) => saveCanvas(...args),
+    autoSaveExecutedCanvas: (...args) => autoSaveExecutedCanvas(...args),
+    normalizeRefList,
+    openRefPickerForList,
+    openCanvasById: (...args) => openCanvasDocById(...args),
+    ensureNovelBibleReady: (dirNode, opts) => novelPromo?.ensureUpstreamBibleAssetsReady?.(dirNode, opts),
+  });
+
+  const novelStepperBar = el("div", {
+    class: "pc-novel-stepper-bar hidden",
+    role: "navigation",
+    "aria-label": "漫剧制作步骤导航",
+  });
+
+  function focusNodeInViewport(nodeId) {
+    const target = state.graph.nodes.find((n) => n.id === nodeId);
+    if (!target) return;
+    const card = findMountedCardEl(nodeId);
+    const w = card?.offsetWidth || defaultNodeWidth(target.type) || 340;
+    const bw = Math.max(360, scrollBoard.clientWidth);
+    const nextScale = Math.max(0.65, Math.min(1.0, state.scale || 0.85));
+    state.scale = +nextScale.toFixed(2);
+    scrollBoard.scrollLeft = 0;
+    scrollBoard.scrollTop = 0;
+    state.panX = Math.round(bw * 0.5 - (Number(target.x || 0) + w * 0.5) * state.scale);
+    state.panY = Math.round(68 - Number(target.y || 0) * state.scale);
+    applyTransform();
+    if (card) {
+      card.classList.remove("is-entry-pulse");
+      void card.offsetWidth;
+      card.classList.add("is-entry-pulse");
+    }
+  }
+
+  const novelPromo = createNovelPromoController({
+    state,
+    ctx,
+    catalog,
+    modRes,
+    recordEdit: (...args) => recordEdit(...args),
+    renderWorkspace: () => renderWorkspace(),
+    renderDrawer: () => renderDrawer(),
+    openRefPickerForList,
+    xhsBatch,
+    saveCanvas: (...args) => saveCanvas(...args),
+    autoSaveExecutedCanvas: (...args) => autoSaveExecutedCanvas(...args),
+    openContinuationCanvas: (...args) => openContinuationCanvas(...args),
+    openCanvasById: (...args) => openCanvasDocById(...args),
+    drawEdges: () => drawEdges(),
+    focusNodeInViewport: (id) => focusNodeInViewport(id),
+  });
+
+  const workspaceArea = el("div", { class: "pc-workspace" },
+    novelStepperBar,
+    edgeActionsBar,
+    scrollBoard,
+    zoomPill,
+    bottomDock,
+    helpWrap,
+    dropOverlay,
+    drawerEl,
+    ctxMenuEl
+  );
+
+  function enterBlankManualCanvas() {
+    state.onboardingActive = false;
+    state.materializing = false;
+    if (!(state.graph?.nodes?.length)) {
+      state.graph = blankGraph(catalog);
+    }
+    state.activePanel = "";
+    recordEdit(true);
+    setTimeout(fitView, 20);
+    toast("已进入自由搭建画布，可随时拖放节点或点击上方 ✨ AI 助手");
+  }
+
+  const canvasArchitect = createCanvasArchitectController({
+    state,
+    catalog,
+    recipes,
+    modRes,
+    novelPromo,
+    getDocs: () => docs,
+    builtins,
+    workspaceArea,
+    scrollBoard,
+    nodesLayer,
+    edgeSvg,
+    renderNodeCard: (...args) => renderNodeCard(...args),
+    drawEdges: () => drawEdges(),
+    updatePortsHighlight: () => updatePortsHighlight(),
+    applyTransform: () => applyTransform(),
+    fitView: () => fitView(),
+    defaultNodeWidth: (t) => defaultNodeWidth(t),
+    nodeShortName: (n) => nodeShortName(n),
+    normalizeGraphData,
+    layoutNodesInTopologicalColumns,
+    ensurePostNode,
+    normalizeRecommendedStyles,
+    cleanCanvasTitleCandidate,
+    openCanvasDocById: (...args) => openCanvasDocById(...args),
+    loadDocObj: (...args) => loadDocObj(...args),
+    hydrateLoadedCanvasRuntime: (...args) => hydrateLoadedCanvasRuntime(...args),
+    saveCanvas: (...args) => saveCanvas(...args),
+    resetCanvasRuntimeScope: () => resetCanvasRuntimeScope(),
+    enterBlankManualCanvas,
+    recordEdit: (...args) => recordEdit(...args),
+    renderWorkspace: () => renderWorkspace(),
+    updateStatusAndSummaries: () => updateStatusAndSummaries(),
+  });
+
+  root.appendChild(el("div", { class: "pc-stage" }, headerBar, recoverableBanner, workspaceArea));
+  xhsBatch.checkRecoverableBatches(recoverableBanner);
+
+  // ==================== Coordinate, Pan, Zoom, Paste & Drop ====================
+  function clientToWorld(clientX, clientY) {
+    const rect = scrollBoard.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left + scrollBoard.scrollLeft - state.panX) / state.scale,
+      y: (clientY - rect.top + scrollBoard.scrollTop - state.panY) / state.scale,
+    };
+  }
+
+  function applyTransform() {
+    world.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.scale})`;
+    zoomResetBtn.textContent = `${Math.round(state.scale * 100)}%`;
+  }
+
+  function defaultNodeWidth(type) {
+    if (type === "parameters") return 390;
+    if (type === "batch_runner" || type === "novel_director" || type === "novel_video") return 372;
+    if (type === "novel_bible") return 364;
+    if (type === "topics" || type === "copy" || type === "novel_source" || type === "novel_book") return 360;
+    if (type === "reference") return 340;
+    if (type === "persona") return 320;
+    return 300;
+  }
+
+  function fitView() {
+    if (!state.graph.nodes.length) return;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    state.graph.nodes.forEach((n) => {
+      const card = findMountedCardEl(n.id);
+      const w = card?.offsetWidth || defaultNodeWidth(n.type);
+      const h = card?.offsetHeight || 260;
+      const x = n.x || 0;
+      const y = n.y || 0;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x + w > maxX) maxX = x + w;
+      if (y + h > maxY) maxY = y + h;
+    });
+    const bw = Math.max(320, scrollBoard.clientWidth - 72);
+    const bh = Math.max(260, scrollBoard.clientHeight - 96);
+    const contentW = Math.max(100, maxX - minX);
+    const contentH = Math.max(100, maxY - minY);
+    const nextScale = Math.max(0.45, Math.min(1.1, Math.min(bw / contentW, bh / contentH)));
+    state.scale = +nextScale.toFixed(2);
+    scrollBoard.scrollLeft = 0;
+    scrollBoard.scrollTop = 0;
+    state.panX = Math.round(36 - minX * state.scale);
+    state.panY = Math.round(66 - minY * state.scale);
+    applyTransform();
+  }
+
+  function autoLayoutNodes() {
+    const nodes = state.graph.nodes;
+    if (!nodes.length) return;
+    // Compute topological column depth (0 = inputs, middle = combine, rightmost = output)
+    const depth = new Map();
+    const getDepth = (id, seen = new Set()) => {
+      if (depth.has(id)) return depth.get(id);
+      if (seen.has(id)) return 0;
+      seen.add(id);
+      const inEdges = state.graph.edges.filter((e) => e.to === id);
+      const d = inEdges.length ? Math.max(...inEdges.map((e) => getDepth(e.from, seen) + 1)) : 0;
+      depth.set(id, d);
+      return d;
+    };
+    nodes.forEach((n) => getDepth(n.id));
+    const maxDepth = Math.max(1, ...Array.from(depth.values()));
+    const hasNovelVideo = nodes.some((n) => n.type === "novel_video");
+    nodes.forEach((n) => {
+      if (n.type === "output" || n.type === "copy" || n.type === "batch_runner") {
+        depth.set(n.id, Math.max(depth.get(n.id) || 1, maxDepth));
+      } else if (n.type === "novel_director" && !hasNovelVideo) {
+        depth.set(n.id, Math.max(depth.get(n.id) || 1, maxDepth));
+      } else if (n.type === "novel_video") {
+        depth.set(n.id, Math.max(depth.get(n.id) || 2, maxDepth));
+      }
+    });
+    const outDepth = Math.max(1, ...nodes.filter((n) => n.type === "output" || n.type === "copy").map((n) => depth.get(n.id) || 1));
+    nodes.forEach((n) => {
+      if (n.type === "post") depth.set(n.id, outDepth + 1);
+    });
+
+    const cols = new Map();
+    nodes.forEach((n) => {
+      const c = depth.get(n.id) || 0;
+      if (!cols.has(c)) cols.set(c, []);
+      cols.get(c).push(n);
+    });
+    const sortedCols = Array.from(cols.keys()).sort((a, b) => a - b);
+    let curX = 44;
+    sortedCols.forEach((c) => {
+      const colNodes = cols.get(c);
+      let colMaxW = 300;
+      let curY = 66;
+      colNodes.forEach((n) => {
+        const card = findMountedCardEl(n.id);
+        const w = card?.offsetWidth || defaultNodeWidth(n.type);
+        const h = card?.offsetHeight || 260;
+        n.x = curX;
+        n.y = curY;
+        if (w > colMaxW) colMaxW = w;
+        curY += h + 28;
+      });
+      curX += colMaxW + 92;
+    });
+    recordEdit(true);
+    setTimeout(fitView, 20);
+    toast("已按流程层级自动整理排布");
+  }
+
+  // Global dismiss & keyboard shortcuts
+  const onDocClick = (e) => {
+    if (!recentWrap.contains(e.target)) {
+      recentWrap.classList.remove("is-open");
+      recentBtn.setAttribute("aria-expanded", "false");
+    }
+    if (!dockAddWrap.contains(e.target)) {
+      dockAddWrap.classList.remove("is-open");
+      dockAddBtn.setAttribute("aria-expanded", "false");
+    }
+    if (!helpWrap.contains(e.target)) {
+      helpWrap.classList.remove("is-open");
+      helpBtn.setAttribute("aria-expanded", "false");
+    }
+    if (!ctxMenuEl.hidden && !ctxMenuEl.contains(e.target)) {
+      if (Date.now() - ctxMenuOpenedAt < 120) return;
+      closeCtxMenu();
+    }
+  };
+  document.addEventListener("click", onDocClick);
+
+  root.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (state.onboardingActive) return;
+      if (state.docId) void saveCanvas();
+      else openSaveDialog();
+      return;
+    }
+    if (e.key === "Escape") {
+      const anyOpen = !ctxMenuEl.hidden
+        || recentWrap.classList.contains("is-open")
+        || dockAddWrap.classList.contains("is-open")
+        || helpWrap.classList.contains("is-open");
+      if (anyOpen) {
+        e.preventDefault();
+        closeAllPopovers();
+        return;
+      }
+    }
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
+    else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) { e.preventDefault(); redo(); }
+    else if ((e.key === "Delete" || e.key === "Backspace") && state.selectedEdgeId) { e.preventDefault(); deleteSelectedEdge(); }
+    else if (e.key === "Escape") { state.connectFrom = ""; state.selectedEdgeId = ""; drawEdges(); updatePortsHighlight(); }
+  });
+
+  // Paste image directly onto Canvas -> auto-create Reference node (#155)
+  async function createReferenceNodeFromFiles(files, dropPos = null) {
+    const imgs = Array.from(files || []).filter((f) => String(f.type || "").startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name || "")).slice(0, MAX_REF_IMAGES);
+    if (!imgs.length) return;
+    toast(`正在导入 ${imgs.length} 张参考图到画布…`);
+    const imported = [];
+    for (const f of imgs) {
+      try {
+        const path = await importTempReferenceFile(f);
+        imported.push({
+          path,
+          label: (f.name || "参考图").replace(/\.[^.]+$/, "") || "参考图",
+          role: "角色长相",
+          note: "",
+          source: "upload",
+        });
+      } catch (err) {
+        toast(err.message || "导入参考图失败");
+      }
+    }
+    if (!imported.length) return;
+    const pos = dropPos || clientToWorld(
+      scrollBoard.getBoundingClientRect().left + Math.min(260, scrollBoard.clientWidth * 0.35),
+      scrollBoard.getBoundingClientRect().top + Math.min(180, scrollBoard.clientHeight * 0.35)
+    );
+    const id = uid("ref");
+    const node = {
+      id,
+      type: "reference",
+      title: imported.length > 1 ? `参考图组 (${imported.length} 张)` : imported[0].label,
+      refMode: "bundle",
+      defaultRole: "角色长相",
+      defaultNote: "",
+      refs: imported,
+      x: Math.max(20, Math.round(pos.x)),
+      y: Math.max(20, Math.round(pos.y)),
+    };
+    state.graph.nodes.push(node);
+    // Convenience: if there's an output node and no edge yet, auto-connect to primary output or combine
+    const targetNode = state.graph.nodes.find((n) => n.type === "combine") || primaryOutputNode();
+    if (targetNode && !canConnect(id, targetNode.id)) {
+      state.graph.edges.push({ id: uid("edge"), from: id, to: targetNode.id });
+    }
+    if (type.startsWith("novel_")) {
+      novelPromo?.syncBookPipelineDownstream?.();
+    }
+    state.selectedId = id;
+    recordEdit(true);
+    toast(`已创建参考图节点并连入流程，可选择每张图的作用`);
+  }
+
+  const unbindPaste = bindPageImagePaste(root, (files) => createReferenceNodeFromFiles(files, null));
+
+  let dragDepth = 0;
+  scrollBoard.addEventListener("dragenter", (e) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+    e.preventDefault();
+    dragDepth++;
+    dropOverlay.classList.remove("hidden");
+  });
+  scrollBoard.addEventListener("dragover", (e) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+    e.preventDefault();
+  });
+  scrollBoard.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropOverlay.classList.add("hidden");
+  });
+  scrollBoard.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    dropOverlay.classList.add("hidden");
+    if (e.dataTransfer?.files?.length) {
+      createReferenceNodeFromFiles(e.dataTransfer.files, clientToWorld(e.clientX, e.clientY));
+    }
+  });
+
+  // Right-click blank canvas -> quick context menu (#155)
+  scrollBoard.addEventListener("contextmenu", (e) => {
+    if (e.target !== scrollBoard && e.target !== world && e.target !== edgeSvg) return;
+    e.preventDefault();
+    const wp = clientToWorld(e.clientX, e.clientY);
+    openCtxMenu(e.clientX, e.clientY, wp.x, wp.y);
+  });
+
+  // Pan & zoom on scrollBoard
+  let panning = null;
+  scrollBoard.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    if (e.target !== scrollBoard && e.target !== world && e.target !== edgeSvg) return;
+    closeCtxMenu();
+    state.selectedId = "";
+    state.selectedEdgeId = "";
+    state.connectFrom = "";
+    drawEdges();
+    updatePortsHighlight();
+    panning = { sx: e.clientX, sy: e.clientY, px: state.panX, py: state.panY };
+    scrollBoard.classList.add("is-panning");
+    scrollBoard.setPointerCapture(e.pointerId);
+  });
+  scrollBoard.addEventListener("pointermove", (e) => {
+    if (!panning) return;
+    state.panX = panning.px + (e.clientX - panning.sx);
+    state.panY = panning.py + (e.clientY - panning.sy);
+    applyTransform();
+  });
+  scrollBoard.addEventListener("pointerup", () => {
+    panning = null;
+    scrollBoard.classList.remove("is-panning");
+  });
+  scrollBoard.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.07 : 0.93;
+    state.scale = Math.max(0.45, Math.min(1.8, state.scale * factor));
+    applyTransform();
+  }, { passive: false });
+
+  // ==================== Edges & Drag-to-Wire ====================
+  let dragWireState = null; // { fromId, startX, startY, curX, curY, active }
+  let previewWireEl = null;
+
+  function primaryOutputNode() {
+    return state.graph.nodes.find((n) => n.id === state.selectedId && n.type === "output")
+      || state.graph.nodes.find((n) => n.id === state.outputNodeId && n.type === "output")
+      || state.graph.nodes.find((n) => n.type === "output");
+  }
+
+  function deleteSelectedEdge() {
+    if (!state.selectedEdgeId) return;
+    state.graph.edges = state.graph.edges.filter((e) => e.id !== state.selectedEdgeId);
+    state.selectedEdgeId = "";
+    recordEdit(true);
+  }
+
+  function canConnect(fromId, toId) {
+    if (fromId === toId) return "不能连接自身";
+    const fromNode = state.graph.nodes.find((n) => n.id === fromId);
+    const toNode = state.graph.nodes.find((n) => n.id === toId);
+    if (!fromNode || !toNode) return "节点不存在";
+    if (toNode.type === "topics") {
+      if (fromNode.type !== "persona") return "批量选题节点只接收「博主身份」节点";
+    } else if (toNode.type === "batch_runner") {
+      if (!["persona", "topics", "parameters", "parameter", "reference", "combine", "copy"].includes(fromNode.type)) {
+        return "轮询出图+文节点仅接收身份、选题、参数、参考图或文案配置节点";
+      }
+    } else if (fromNode.type === "persona" || fromNode.type === "topics" || fromNode.type === "batch_runner") {
+      if (fromNode.type === "persona") return "博主身份节点只能连到「批量选题」或「轮询出图+文」节点";
+      if (fromNode.type === "topics") return "批量选题节点只能连到「轮询出图+文」节点";
+      return "轮询出图+文节点已是批量终点，会自动生成独立笔记";
+    } else if (toNode.type === "novel_book") {
+      return "「小说导入与管理」是起始书源节点，请从其右侧输出圆点连向「本章原文与分集」";
+    } else if (toNode.type === "novel_source") {
+      if (fromNode.type !== "novel_book") return "本章原文与分集节点仅接收「小说导入与管理」节点";
+    } else if (toNode.type === "novel_bible") {
+      if (fromNode.type !== "novel_source") return "角色与场景设定节点仅接收「本章原文与分集」节点";
+    } else if (toNode.type === "novel_director") {
+      if (!["novel_source", "novel_bible", "reference", "copy", "parameters"].includes(fromNode.type)) {
+        return "漫画推文导演台仅接收本章原文、角色与场景设定、参考图、参数或文案节点";
+      }
+    } else if (toNode.type === "novel_video") {
+      if (fromNode.type !== "novel_director") return "漫剧视频合成节点仅接收「漫画推文导演台」节点";
+    } else if (fromNode.type === "novel_book" || fromNode.type === "novel_source" || fromNode.type === "novel_bible" || fromNode.type === "novel_director" || fromNode.type === "novel_video") {
+      if (fromNode.type === "novel_book") return "小说导入与管理节点请连接到「本章原文与分集」节点";
+      if (fromNode.type === "novel_source") return "本章原文节点只能连到「角色与场景设定」或「漫画推文导演台」";
+      if (fromNode.type === "novel_bible") return "角色与场景设定节点只能连到「漫画推文导演台」";
+      if (fromNode.type === "novel_director") return "漫画推文导演台请连接到「漫剧视频合成」节点";
+      return "漫剧视频合成节点已是流水线终点";
+    } else if (toNode.type === "post") {
+      if (fromNode.type !== "output" && fromNode.type !== "copy") return "笔记节点只接收「批量出图」和「文案生成」节点";
+      if (fromNode.type === "copy" && state.graph.edges.some((e) => e.to === toId && state.graph.nodes.find((n) => n.id === e.from)?.type === "copy")) {
+        return "一个笔记节点只能连接一个文案节点";
+      }
+    } else if (fromNode.type === "output" || fromNode.type === "copy" || fromNode.type === "post" || toNode.type === "parameter" || toNode.type === "parameters" || toNode.type === "reference" || toNode.type === "persona") {
+      return fromNode.type === "output" || fromNode.type === "copy"
+        ? "出图/文案节点的结果只能连到「笔记」节点"
+        : "只能从上游输出圆点连接到下游输入圆点";
+    }
+    if (state.graph.edges.some((e) => e.from === fromId && e.to === toId)) return "连线已存在";
+    // Cycle detection
+    const stack = [toId];
+    const seen = new Set();
+    while (stack.length) {
+      const cur = stack.pop();
+      if (cur === fromId) return "连线会形成闭环";
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      state.graph.edges.filter((e) => e.from === cur).forEach((e) => stack.push(e.to));
+    }
+    return "";
+  }
+
+  function findMountedCardEl(nodeId) {
+    const target = String(nodeId || "");
+    if (!target) return null;
+    for (const child of nodesLayer.children) {
+      if (child.dataset?.card === target) return child;
+    }
+    return null;
+  }
+
+  function portPosition(nodeId, direction) {
+    const card = findMountedCardEl(nodeId);
+    const port = card?.querySelector(`[data-port="${direction}"]`);
+    if (port && card) {
+      return {
+        x: card.offsetLeft + port.offsetLeft + port.offsetWidth / 2,
+        y: card.offsetTop + port.offsetTop + port.offsetHeight / 2,
+      };
+    }
+    const n = state.graph.nodes.find((x) => x.id === nodeId);
+    if (!n) return { x: 0, y: 0 };
+    const w = defaultNodeWidth(n.type);
+    return { x: (n.x || 0) + (direction === "out" ? w : 0), y: (n.y || 0) + 60 };
+  }
+
+  function drawPreviewWire() {
+    if (previewWireEl) {
+      previewWireEl.remove();
+      previewWireEl = null;
+    }
+    const activeWire = dragWireState?.active
+      ? { nodeId: dragWireState.nodeId || dragWireState.fromId, direction: dragWireState.direction || "out", curX: dragWireState.curX, curY: dragWireState.curY }
+      : pendingWirePreview;
+    if (!activeWire) return;
+    const isOut = activeWire.direction !== "in";
+    const anchor = portPosition(activeWire.nodeId, isOut ? "out" : "in");
+    const a = isOut ? anchor : { x: activeWire.curX, y: activeWire.curY };
+    const b = isOut ? { x: activeWire.curX, y: activeWire.curY } : anchor;
+    const bend = Math.max(45, Math.abs(b.x - a.x) * 0.45);
+    const d = `M ${a.x} ${a.y} C ${a.x + bend} ${a.y}, ${b.x - bend} ${b.y}, ${b.x} ${b.y}`;
+    previewWireEl = document.createElementNS(svgNS, "path");
+    previewWireEl.setAttribute("class", "pc-wire-preview");
+    previewWireEl.setAttribute("d", d);
+    edgeSvg.appendChild(previewWireEl);
+  }
+
+  function drawEdges() {
+    while (edgeSvg.firstChild) edgeSvg.removeChild(edgeSvg.firstChild);
+    previewWireEl = null;
+    for (const edge of state.graph.edges) {
+      const fromCard = findMountedCardEl(edge.from);
+      const toCard = findMountedCardEl(edge.to);
+      if (!fromCard || !toCard) continue;
+      const a = portPosition(edge.from, "out");
+      const b = portPosition(edge.to, "in");
+      const bend = Math.max(45, Math.abs(b.x - a.x) * 0.45);
+      const d = `M ${a.x} ${a.y} C ${a.x + bend} ${a.y}, ${b.x - bend} ${b.y}, ${b.x} ${b.y}`;
+      const g = document.createElementNS(svgNS, "g");
+      const toExec = toCard.classList.contains("is-comfy-executing");
+      const fromDone = fromCard.classList.contains("is-comfy-done") || fromCard.classList.contains("is-comfy-executing");
+      const flowBadge = novelPromo?.getEdgeFlowBadge ? novelPromo.getEdgeFlowBadge(edge) : null;
+      g.setAttribute(
+        "class",
+        "pc-wire"
+          + (state.selectedEdgeId === edge.id ? " is-selected" : "")
+          + (flowBadge?.isBatch ? " is-batch-queue" : "")
+          + (toExec ? " is-comfy-flowing" : (fromDone ? " is-comfy-done" : ""))
+      );
+      if (edge.id) g.setAttribute("data-edge-id", edge.id);
+      const line = document.createElementNS(svgNS, "path");
+      line.setAttribute("class", "pc-wire-line");
+      line.setAttribute("d", d);
+      const hit = document.createElementNS(svgNS, "path");
+      hit.setAttribute("class", "pc-wire-hit");
+      hit.setAttribute("d", d);
+      hit.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.selectedEdgeId = state.selectedEdgeId === edge.id ? "" : edge.id;
+        drawEdges();
+      });
+      g.append(line, hit);
+      if (flowBadge?.label) {
+        const mx = (a.x + b.x) / 2;
+        const my = (a.y + b.y) / 2;
+        const bg = document.createElementNS(svgNS, "g");
+        bg.setAttribute("class", "pc-wire-badge");
+        bg.setAttribute("transform", `translate(${mx.toFixed(1)}, ${my.toFixed(1)})`);
+        const lblText = String(flowBadge.label);
+        const pillW = Math.max(76, Math.min(168, [...lblText].length * 10 + 18));
+        const rect = document.createElementNS(svgNS, "rect");
+        rect.setAttribute("class", "pc-wire-badge-rect" + (flowBadge.isRunning ? " is-running" : ""));
+        rect.setAttribute("x", String(-pillW / 2));
+        rect.setAttribute("y", "-10.5");
+        rect.setAttribute("width", String(pillW));
+        rect.setAttribute("height", "21");
+        rect.setAttribute("rx", "10.5");
+        const txt = document.createElementNS(svgNS, "text");
+        txt.setAttribute("class", "pc-wire-badge-text" + (flowBadge.isRunning ? " is-running" : ""));
+        txt.setAttribute("x", "0");
+        txt.setAttribute("y", "0.5");
+        txt.textContent = lblText;
+        bg.append(rect, txt);
+        g.appendChild(bg);
+      }
+      edgeSvg.appendChild(g);
+    }
+    drawPreviewWire();
+    edgeActionsBar.hidden = !state.selectedEdgeId;
+  }
+
+  function updatePortsHighlight() {
+    const activeDir = dragWireState?.active
+      ? (dragWireState.direction || "out")
+      : (pendingWirePreview ? pendingWirePreview.direction : "out");
+    const activeNode = dragWireState?.active
+      ? (dragWireState.nodeId || dragWireState.fromId)
+      : (pendingWirePreview ? pendingWirePreview.nodeId : state.connectFrom);
+    nodesLayer.querySelectorAll("[data-port]").forEach((p) => {
+      const nid = p.dataset.node;
+      const dir = p.dataset.port;
+      p.setAttribute("aria-pressed", String(dir === activeDir && activeNode === nid));
+      const available = activeDir === "out"
+        ? Boolean(activeNode && dir === "in" && !canConnect(activeNode, nid))
+        : Boolean(activeNode && dir === "out" && !canConnect(nid, activeNode));
+      p.classList.toggle("is-available", available);
+    });
+  }
+
+  function findSnappedPort(clientX, clientY, sourceId, targetDir) {
+    const canLink = (nid) => (targetDir === "in" ? !canConnect(sourceId, nid) : !canConnect(nid, sourceId));
+    const sel = `[data-port="${targetDir}"]`;
+    const direct = document.elementFromPoint(clientX, clientY)?.closest?.(sel);
+    if (direct && direct.dataset.node && canLink(direct.dataset.node)) {
+      return direct.dataset.node;
+    }
+    let bestId = "";
+    let bestDist = 28;
+    nodesLayer.querySelectorAll(sel).forEach((p) => {
+      const nid = p.dataset.node;
+      if (!nid || !canLink(nid)) return;
+      const r = p.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const dist = Math.hypot(clientX - cx, clientY - cy);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestId = nid;
+      }
+    });
+    return bestId;
+  }
+
+  function findSnappedInPort(clientX, clientY, fromId) {
+    return findSnappedPort(clientX, clientY, fromId, "in");
+  }
+
+  // ==================== Shared Reference List Editor (with Roles & Purpose Note) ====================
+  function openImageLightbox(imgPath, titleText, extraActions = []) {
+    openMediaLightbox({
+      items: [{ path: imgPath, title: titleText || "大图预览" }],
+      index: 0,
+      title: titleText || "大图预览",
+      extraActions,
+    });
+  }
+
+  function openRunImageLightbox(runObj, clickedIm, sourceNode = null) {
+    const doneImgs = (runObj?.images || []).filter((x) => x.status === "done" && (x.path || x.thumb));
+    const list = doneImgs.length ? doneImgs : [clickedIm].filter(Boolean);
+    const startIdx = Math.max(0, list.findIndex((x) => (clickedIm?.id && x.id === clickedIm.id) || (clickedIm?.path && x.path === clickedIm.path)));
+    openMediaLightbox({
+      items: list.map((x, idx) => ({
+        path: x.path || x.thumb,
+        thumb: x.thumb || x.path,
+        title: x.theme || `${runObj?.title || "画布生成图"} #${idx + 1}`,
+        width: x.width || 0,
+        height: x.height || 0,
+        imageId: x.id || "",
+        runId: runObj?.id || "",
+        raw: x,
+      })),
+      index: startIdx,
+      title: runObj?.title || "成品预览",
+      extraActions: (cur, close) => [
+        cur?.raw ? el("button", {
+          type: "button",
+          class: "btn btn-sm",
+          onClick: () => { close(); promoteImageToReferenceNode(cur.raw, sourceNode); },
+        }, "🔁 设为参考图节点") : null,
+      ],
+    });
+  }
+
+  function openRefPickerForList(currentList, { defaultRole = "", defaultNote = "", title = "选择画布参考图", onPicked } = {}) {
+    const existing = normalizeRefList(currentList, defaultRole, defaultNote);
+    const prevByPath = new Map(existing.map((r) => [r.path, r]));
+    openReferencePickerModal({
+      currentRefs: existing.map((r) => r.path),
+      maxCount: MAX_REF_IMAGES,
+      title,
+      onConfirm: (nextPaths, nextMeta) => {
+        const metaByPath = new Map((nextMeta || []).map((m) => [m.localPath, m]));
+        const merged = (nextPaths || []).map((p) => {
+          const prev = prevByPath.get(p);
+          const m = metaByPath.get(p);
+          if (prev) return { ...prev, label: prev.label || m?.label || "" };
+          return {
+            path: p,
+            label: m?.label || p.split(/[\\/]/).pop() || "参考图",
+            role: defaultRole || "角色长相",
+            note: defaultNote || "",
+            source: m?.source || "upload",
+            galleryId: m?.galleryId || "",
+            itemId: m?.itemId || "",
+            variant: m?.variant || "",
+            assetId: m?.assetId || "",
+          };
+        });
+        onPicked(merged);
+      },
+    });
+  }
+
+  function renderReferenceItemsEditor(refList, { defaultRole = "", defaultNote = "", onChange, emptyText = "点击选择参考图（自建图库 / 扩展图鉴 / 本地上传 / 粘贴）" } = {}) {
+    const listWrap = el("div", { class: "pc-ref-list" });
+    const items = normalizeRefList(refList, defaultRole, defaultNote);
+
+    if (!items.length) {
+      listWrap.appendChild(el("button", {
+        type: "button",
+        class: "pc-ref-drop-hint",
+        onClick: () => openRefPickerForList(items, {
+          defaultRole,
+          defaultNote,
+          onPicked: (next) => onChange(next, true),
+        }),
+      }, `🖼️ ${emptyText}`));
+      return listWrap;
+    }
+
+    items.forEach((item, idx) => {
+      const rolePills = el("div", { class: "pc-ref-roles", role: "group", "aria-label": `参考图 ${idx + 1} 作用` },
+        ...REF_ROLES.map((rk) => el("button", {
+          type: "button",
+          class: "pc-ref-role-pill",
+          "aria-pressed": String((item.role || "") === rk),
+          onClick: () => {
+            const next = items.map((x, j) => (j === idx ? { ...x, role: x.role === rk ? "" : rk } : x));
+            onChange(next, true);
+          },
+        }, rk))
+      );
+
+      const noteIn = el("input", {
+        type: "text",
+        class: "input pc-ref-note-in",
+        value: item.note || "",
+        placeholder: item.role === "角色长相"
+          ? "说明作用：如保留五官发型，衣服按主题重画…"
+          : item.role === "构图姿势"
+          ? "说明作用：如只参考动作机位，不照搬背景…"
+          : "用一句话描述这张参考图的作用（选填）…",
+        "aria-label": `参考图 ${idx + 1} 作用说明`,
+      });
+      noteIn.addEventListener("input", () => {
+        items[idx].note = noteIn.value;
+        onChange(items, false);
+      });
+
+      listWrap.appendChild(el("div", { class: "pc-ref-item" },
+        el("div", { class: "pc-ref-item-top" },
+          el("div", {
+            class: "pc-ref-thumb",
+            title: "点击查看大图",
+            onClick: () => openImageLightbox(item.path, item.label || `参考图 ${idx + 1}`),
+          },
+            bindLocalImgFallback(el("img", { src: localImg(item.path), alt: item.label || `参考图 ${idx + 1}` }), { compact: true }),
+            el("span", { class: "pc-ref-idx-badge" }, `图${idx + 1}`)
+          ),
+          el("div", { class: "pc-ref-item-meta" },
+            el("div", { class: "pc-ref-item-head" },
+              el("span", { class: "pc-ref-item-name", title: item.label || item.path }, item.label || `参考图 ${idx + 1}`),
+              el("button", {
+                type: "button",
+                class: "btn btn-sm",
+                style: { padding: "1px 6px", fontSize: "10.5px" },
+                onClick: () => {
+                  const next = items.filter((_, j) => j !== idx);
+                  onChange(next, true);
+                },
+              }, "移除")
+            ),
+            rolePills
+          )
+        ),
+        noteIn
+      ));
+    });
+
+    if (items.length < MAX_REF_IMAGES) {
+      listWrap.appendChild(el("button", {
+        type: "button",
+        class: "pc-add-candidate",
+        onClick: () => openRefPickerForList(items, {
+          defaultRole,
+          defaultNote,
+          onPicked: (next) => onChange(next, true),
+        }),
+      }, `＋ 添加/更换参考图 (${items.length}/${MAX_REF_IMAGES})`));
+    }
+
+    return listWrap;
+  }
+
+  // ==================== Apply My Recipe Dialog ====================
+  function openApplyRecipeModal(paramsNode) {
+    if (!recipes.length) {
+      toast("暂无已保存的「我的配方」，可先在画廊/生图页保存常用配方");
+      return;
+    }
+    const list = el("div", { class: "col", style: { gap: "8px", maxHeight: "56vh", overflowY: "auto" } });
+    recipes.forEach((rec) => {
+      const s1 = rec.styleIds?.[0] || rec.style || "";
+      const s2 = rec.styleIds?.[1] || rec.style2 || "";
+      const stObj = catalog.styles.find((s) => s.number === s1);
+      const summary = [s1 && (s2 ? `${s1}+${s2}` : s1), rec.layoutId || rec.layout, rec.ratio, rec.colorId || rec.color].filter(Boolean).join(" · ");
+      list.appendChild(el("button", {
+        type: "button",
+        class: "card row",
+        style: { justifyContent: "space-between", padding: "9px 12px", textAlign: "left", cursor: "pointer", gap: "10px" },
+        onClick: () => {
+          const order = new Set(paramsNode.fieldOrder || Object.keys(paramsNode.fields || {}));
+          if (s1) {
+            paramsNode.fields.style1 = [s2 ? { style1: s1, style2: s2 } : s1];
+            order.add("style1");
+          }
+          if (rec.layoutId || rec.layout) {
+            paramsNode.fields.layout = [rec.layoutId || rec.layout];
+            order.add("layout");
+          }
+          if (rec.ratio) {
+            paramsNode.fields.ratio = [rec.ratio];
+            order.add("ratio");
+          }
+          if (rec.colorId || rec.color) {
+            paramsNode.fields.colors = [[rec.colorId || rec.color]];
+            order.add("colors");
+          }
+          if (rec.toneId || rec.tone) {
+            paramsNode.fields.tones = [[rec.toneId || rec.tone]];
+            order.add("tones");
+          }
+          paramsNode.fieldOrder = Array.from(order);
+          closeModal();
+          recordEdit(true);
+          toast(`已套用配方：${rec.name || s1}`);
+        },
+      },
+      el("div", { class: "row", style: { gap: "10px", minWidth: "0" } },
+        stObj?.image ? el("img", { src: packImg(stObj.image), alt: "", style: { width: "36px", height: "36px", borderRadius: "6px", objectFit: "cover" } }) : null,
+        el("div", { class: "col", style: { gap: "2px", minWidth: "0" } },
+          el("strong", null, rec.name || "未命名配方"),
+          el("span", { class: "muted", style: { fontSize: "11.5px" } }, summary || "画风配方")
+        )
+      ),
+      el("span", { class: "badge badge-accent" }, "套用")));
+    });
+    showModal("套用我的配方", list, [el("button", { type: "button", class: "btn", onClick: closeModal }, "关闭")]);
+  }
+
+  // ==================== Spawn Reference Node From Generated Image (Visual Loop #155) ====================
+  function promoteImageToReferenceNode(im, anchorNode = null) {
+    const imgPath = String(im?.path || "").trim();
+    if (!imgPath) return;
+    const baseNode = anchorNode || primaryOutputNode();
+    const x = baseNode ? Math.round((baseNode.x || 480) + 360) : 840;
+    const y = baseNode ? Math.round(baseNode.y || 120) : 120;
+    const id = uid("ref");
+    const newNode = {
+      id,
+      type: "reference",
+      title: `衍生参考 · ${String(im.theme || "成品图").slice(0, 14)}`,
+      refMode: "bundle",
+      defaultRole: "垫图重绘",
+      defaultNote: "",
+      refs: [{
+        path: imgPath,
+        label: im.theme || "画布生成图",
+        role: "垫图重绘",
+        note: "基于上轮生成图继续微调或延展",
+        source: "work",
+      }],
+      x,
+      y,
+    };
+    state.graph.nodes.push(newNode);
+    if (type.startsWith("novel_")) {
+      novelPromo?.syncBookPipelineDownstream?.();
+    }
+    state.selectedId = id;
+    if (state.view === "guided") state.view = "free";
+    recordEdit(true);
+    toast("已将成品图转为新的「参考图」节点，可继续连线迭代创作");
+  }
+
+  // ==================== Parameter Field Editor ====================
+  function renderFieldEditor(node, fieldName, rawValues) {
+    let values = rawValues;
+    if (!Array.isArray(values)) {
+      values = coerceCanvasParamFieldArray(fieldName, values, catalog);
+      if (node?.type === "parameters" && node.fields && typeof node.fields === "object") {
+        node.fields[fieldName] = values;
+      } else if (node?.type === "parameter") {
+        node.values = values;
+      }
+    }
+    const wrap = el("div", { class: "col", style: { gap: "8px" } });
+
+    values.forEach((val, idx) => {
+      const card = el("div", { class: "pc-candidate" });
+      card.appendChild(el("div", { class: "pc-candidate-heading" },
+        el("span", null, `${PARAM_LABELS[fieldName] || fieldName} ${idx + 1}`),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm",
+          style: { padding: "1px 6px", fontSize: "10.5px" },
+          onClick: () => {
+            if (values.length === 1) values[0] = initialCandidate(fieldName, catalog, [val]);
+            else values.splice(idx, 1);
+            recordEdit(true);
+          },
+        }, "移除")
+      ));
+
+      if (fieldName === "refs") {
+        card.appendChild(renderReferenceItemsEditor(Array.isArray(val) ? val : [val], {
+          defaultRole: "角色长相",
+          onChange: (next, shouldReRender) => {
+            values[idx] = next;
+            recordEdit(shouldReRender);
+          },
+          emptyText: "添加本组参考图并设定作用",
+        }));
+      } else if (fieldName === "prompt") {
+        const ta = el("textarea", { class: "textarea", rows: "2", style: { minHeight: "56px", fontSize: "12.5px" }, placeholder: "描述想要画的主题内容，如：雨夜书店窗边的猫…" });
+        ta.value = String(val || "");
+        ta.addEventListener("input", () => { values[idx] = ta.value; recordEdit(false); });
+        card.appendChild(ta);
+      } else if (fieldName === "text") {
+        const formatTextStats = (s) => {
+          const str = String(s || "");
+          const chars = [...str].length;
+          if (!chars) return "0 字";
+          const lines = str.split(/\r?\n/).length;
+          return lines > 1 ? `${chars} 字 · ${lines} 行` : `${chars} 字`;
+        };
+        const ta = el("textarea", {
+          class: "textarea pc-canvas-text-ta",
+          rows: "2",
+          placeholder: "可选：画面文字（支持换行与长文案，点下方「⤢ 大窗编辑」可展开查看）…",
+        });
+        ta.value = String(val || "");
+        const statEl = el("span", { class: "muted mono", style: { fontSize: "10.5px" } }, formatTextStats(ta.value));
+        const syncTaHeight = () => {
+          ta.style.height = "auto";
+          ta.style.height = `${Math.min(200, Math.max(54, ta.scrollHeight + 2))}px`;
+        };
+        ta.addEventListener("input", () => {
+          values[idx] = ta.value;
+          statEl.textContent = formatTextStats(ta.value);
+          syncTaHeight();
+          recordEdit(false);
+        });
+        ta.addEventListener("wheel", (e) => {
+          if (ta.scrollHeight > ta.clientHeight + 2) e.stopPropagation();
+        }, { passive: true });
+        requestAnimationFrame(syncTaHeight);
+
+        const openLongTextModal = () => {
+          const bigTa = el("textarea", {
+            class: "textarea pc-canvas-longtext-ta",
+            rows: "11",
+            placeholder: "输入要渲染在图片中的文字内容（支持多行换行、要点列表与长文案）…",
+          });
+          bigTa.value = String(values[idx] || "");
+          const bigStat = el("span", { class: "muted mono", style: { fontSize: "12px", marginRight: "auto" } }, formatTextStats(bigTa.value));
+          bigTa.addEventListener("input", () => {
+            bigStat.textContent = formatTextStats(bigTa.value);
+          });
+          const body = el("div", { class: "col", style: { gap: "8px" } },
+            el("div", { class: "muted", style: { fontSize: "12px" } }, "支持多行排版与较长信息图/干货卡片文案；保存后自动同步回当前画布节点。"),
+            bigTa
+          );
+          showModal(`🔤 编辑画面文字（第 ${idx + 1} 项）`, body, [
+            bigStat,
+            el("button", {
+              type: "button",
+              class: "btn",
+              onClick: async () => toast((await copyText(bigTa.value)) ? "已复制画面文字" : "复制失败"),
+            }, "📋 复制全文"),
+            el("button", { type: "button", class: "btn", onClick: closeModal }, "取消"),
+            el("button", {
+              type: "button",
+              class: "btn btn-primary",
+              onClick: () => {
+                values[idx] = bigTa.value;
+                ta.value = bigTa.value;
+                statEl.textContent = formatTextStats(bigTa.value);
+                syncTaHeight();
+                recordEdit(false);
+                closeModal();
+                toast("已更新画面文字");
+              },
+            }, "保存并关闭"),
+          ], { className: "modal-canvas-longtext" });
+          requestAnimationFrame(() => bigTa.focus());
+        };
+
+        card.appendChild(ta);
+        card.appendChild(el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center", gap: "6px" } },
+          statEl,
+          el("button", {
+            type: "button",
+            class: "pc-xhs-mini-link",
+            title: "在大窗口中舒适查看和编辑长文案",
+            onClick: openLongTextModal,
+          }, "⤢ 大窗编辑")
+        ));
+      } else if (fieldName === "style1") {
+        const pair = typeof val === "object" && val ? { ...val } : { style1: String(val || ""), style2: "" };
+        const makeStyleCard = (subKey, lbl) => {
+          const code = pair[subKey] || "";
+          const obj = catalog.styles.find((s) => s.number === code);
+          return el("button", {
+            type: "button",
+            class: "make-image-picker-card" + (code ? " is-selected" : ""),
+            style: { minHeight: "56px", padding: "6px 8px" },
+            onClick: () => {
+              openResourceDialog(lbl, catalog.styles, code, (picked) => {
+                pair[subKey] = picked;
+                values[idx] = !pair.style1 ? "" : (pair.style2 ? pair : pair.style1);
+                recordEdit(true);
+              }, { empty: subKey === "style2" ? "不融合第二画风" : "", kind: "style" });
+            },
+          },
+          el("div", { class: "make-image-picker-thumb", style: { width: "34px", height: "38px", flexBasis: "34px" } },
+            obj?.image ? el("img", { src: packImg(obj.image), alt: "" }) : el("span", { class: "make-image-picker-placeholder" }, "＋")
+          ),
+          el("div", { class: "make-image-picker-info" },
+            el("span", { class: "make-image-picker-badge" }, code ? `${lbl} · ${code}` : lbl),
+            el("strong", { class: "make-image-picker-name" }, obj ? resourceName(obj) : (subKey === "style2" ? "可选融合副画风" : "点击选择画风"))
+          ));
+        };
+        card.appendChild(makeStyleCard("style1", "主画风"));
+        if (pair.style1) card.appendChild(makeStyleCard("style2", "融合副画风"));
+      } else if (fieldName === "layout") {
+        const code = String(val || "");
+        const obj = catalog.layouts.find((l) => resourceId(l) === code);
+        card.appendChild(el("button", {
+          type: "button",
+          class: "make-image-picker-card" + (code ? " is-selected" : ""),
+          style: { minHeight: "56px", padding: "6px 8px" },
+          onClick: () => {
+            openResourceDialog("图型", catalog.layouts, code, (picked) => {
+              values[idx] = picked;
+              if (isLogoLayout(picked, catalog?.layouts)) {
+                if (!node.fields) node.fields = {};
+                const modesArr = Array.isArray(node.fields.mode) ? node.fields.mode : [];
+                modesArr[idx] = "pure-image";
+                node.fields.mode = modesArr;
+                toast("已选中 Logo 设计图型，已强制切换为纯图模式");
+              }
+              if (isComicStoryboardLayout(picked, catalog?.layouts)) {
+                if (node.comicNarration === undefined) node.comicNarration = true;
+                if (node.comicBubble === undefined) node.comicBubble = true;
+              }
+              recordEdit(true);
+            }, { empty: "自由构图", kind: "layout" });
+          },
+        },
+        el("div", { class: "make-image-picker-thumb", style: { width: "34px", height: "38px", flexBasis: "34px" } },
+          obj?.image ? el("img", { src: packImg(obj.image), alt: "" }) : el("span", { class: "make-image-picker-placeholder" }, "＋")
+        ),
+        el("div", { class: "make-image-picker-info" },
+          el("span", { class: "make-image-picker-badge" }, code ? `图型 · ${code}` : "图型"),
+          el("strong", { class: "make-image-picker-name" }, obj ? resourceName(obj) : "自由构图（点击挑选）")
+        )));
+        if (isComicStoryboardLayout(code, catalog?.layouts)) {
+          const narrChk = el("input", { type: "checkbox", checked: node.comicNarration !== false });
+          const bubChk = el("input", { type: "checkbox", checked: node.comicBubble !== false });
+          narrChk.addEventListener("change", () => { node.comicNarration = narrChk.checked; recordEdit(false); });
+          bubChk.addEventListener("change", () => { node.comicBubble = bubChk.checked; recordEdit(false); });
+          card.appendChild(el("div", { class: "pc-comic-param-row" },
+            el("span", { class: "muted", style: { fontSize: "11px", fontWeight: "600" } }, "漫画分镜"),
+            el("div", { class: "row", style: { gap: "10px", alignItems: "center", flexWrap: "wrap" } },
+              el("label", {
+                class: "pc-comic-param-chk",
+                title: "勾选后拼接关键词：【在图片上方或底部有清晰的旁白陈述】",
+              }, narrChk, el("span", null, "旁白")),
+              el("label", {
+                class: "pc-comic-param-chk",
+                title: "勾选后拼接关键词：【气泡文字清晰】",
+              }, bubChk, el("span", null, "气泡文字"))
+            )
+          ));
+        }
+      } else if (fieldName === "ratio") {
+        const inp = el("input", { class: "input", style: { fontSize: "12px", fontFamily: "var(--font-mono)" }, value: String(val || "3:4"), placeholder: "如 3:4 或 16:9" });
+        inp.addEventListener("input", () => { values[idx] = inp.value.trim(); recordEdit(false); });
+        const pills = el("div", { class: "row", style: { gap: "4px", flexWrap: "wrap" } },
+          ...RATIOS.slice(0, 5).map(([rv, rl]) => el("button", {
+            type: "button",
+            class: "btn btn-sm" + (val === rv ? " btn-primary" : ""),
+            style: { padding: "2px 7px", fontSize: "11px" },
+            onClick: () => { values[idx] = rv; recordEdit(true); },
+          }, `${rl} ${rv}`))
+        );
+        card.append(pills, inp);
+      } else if (fieldName === "mode") {
+        const nodeLayout = node.fields?.layout?.[idx] || node.fields?.layout?.[0] || "";
+        const logoActive = isLogoLayout(nodeLayout, catalog?.layouts);
+        const shownMode = logoActive ? "pure-image" : val;
+        card.appendChild(el("div", { class: "row", style: { gap: "5px", flexWrap: "wrap" } },
+          ...[["graphic-text", "图文"], ["pure-image", "纯图"], ["poster", "海报"]].map(([mv, ml]) => el("button", {
+            type: "button",
+            class: "btn btn-sm" + (shownMode === mv ? " btn-primary" : ""),
+            onClick: () => {
+              if (logoActive && mv !== "pure-image") {
+                values[idx] = "pure-image";
+                toast("Logo 设计图型强制使用纯图模式");
+                recordEdit(true);
+                return;
+              }
+              values[idx] = mv;
+              recordEdit(true);
+            },
+          }, ml))
+        ));
+      } else if (fieldName === "whitespace") {
+        card.appendChild(el("div", { class: "row", style: { gap: "5px", flexWrap: "wrap" } },
+          ...WHITESPACE_OPTIONS.map(([wv, wl]) => el("button", {
+            type: "button",
+            class: "btn btn-sm" + ((val || "") === wv ? " btn-primary" : ""),
+            onClick: () => { values[idx] = wv; recordEdit(true); },
+          }, wl))
+        ));
+      } else if (fieldName === "colors" || fieldName === "tones") {
+        const list = Array.isArray(val) ? val : [val].filter(Boolean);
+        const catalogList = fieldName === "colors" ? catalog.colors : catalog.tones;
+        const first = catalogList.find((x) => resourceId(x) === list[0]);
+        card.appendChild(el("button", {
+          type: "button",
+          class: "btn btn-sm",
+          onClick: () => {
+            openResourceDialog(PARAM_LABELS[fieldName], catalogList, list[0] || "", (picked) => {
+              values[idx] = picked ? [picked] : [];
+              recordEdit(true);
+            }, { empty: "不指定" });
+          },
+        }, list[0] ? `${list[0]} ${first ? resourceName(first) : ""}（更换）` : `＋ 选择${PARAM_LABELS[fieldName]}`));
+      } else if (fieldName === "moods") {
+        const list = Array.isArray(val) ? val : [val].filter(Boolean);
+        card.appendChild(el("div", { class: "row", style: { gap: "4px", flexWrap: "wrap" } },
+          ...DEFAULT_MOODS.map((m) => el("button", {
+            type: "button",
+            class: "btn btn-sm studio-chip-btn" + (list.includes(m) ? " btn-primary" : ""),
+            onClick: () => {
+              values[idx] = list.includes(m) ? list.filter((x) => x !== m) : [...list, m];
+              recordEdit(true);
+            },
+          }, m))
+        ));
+      }
+
+      wrap.appendChild(card);
+    });
+
+    wrap.appendChild(el("button", {
+      type: "button",
+      class: "pc-add-candidate",
+      onClick: () => {
+        values.push(initialCandidate(fieldName, catalog, values));
+        recordEdit(true);
+      },
+    }, fieldName === "refs" ? "＋ 添加下一组参考图方案" : `＋ 添加${PARAM_LABELS[fieldName] || fieldName}候选`));
+
+    return wrap;
+  }
+
+  function buildMatchingBlock(node, isGuided = false) {
+    const outInfo = node.type === "output" ? expandOutputNode(node) : null;
+    const sources = node.type === "parameters"
+      ? (node.fieldOrder || Object.keys(node.fields || {})).filter((f) => hasOwn(node.fields || {}, f)).map((f) => {
+          const rawField = node.fields[f];
+          const arr = Array.isArray(rawField) ? rawField : coerceCanvasParamFieldArray(f, rawField, catalog);
+          return {
+            field: f,
+            name: PARAM_LABELS[f] || f,
+            values: f === "refs"
+              ? (arr.length ? arr.map((g) => normalizeRefList(Array.isArray(g) ? g : [g])) : [[]])
+              : arr,
+          };
+        })
+      : upstreamSources(node.id);
+    const expanded = expandRowsFromSources(sources, node.mode || "cartesian");
+    const box = el("div", { class: "pc-matching-preview" });
+
+    if (expanded.error) {
+      box.appendChild(el("p", { class: "badge badge-warn" }, expanded.error));
+      return box;
+    }
+
+    const varying = sources.filter((s) => (s.values?.length || s.count || 0) > 1);
+    if (varying.length > 1 || node.type === "parameters" || node.type === "combine") {
+      const cart = expandRowsFromSources(sources, "cartesian");
+      const zip = expandRowsFromSources(sources, "zip");
+      const curMode = node.mode || "cartesian";
+      box.appendChild(el("div", { class: "pc-match-choices", role: "group", "aria-label": "搭配方式" },
+        el("button", {
+          type: "button",
+          "aria-pressed": String(curMode === "cartesian"),
+          onClick: () => { node.mode = "cartesian"; recordEdit(true); },
+        }, el("strong", null, "逐个交叉搭配"), el("span", null, `共 ${cart.count} 组`)),
+        el("button", {
+          type: "button",
+          "aria-pressed": String(curMode === "zip"),
+          onClick: () => { node.mode = "zip"; recordEdit(true); },
+        }, el("strong", null, "按顺序一一配对"), el("span", null, zip.error ? "数量不同需对齐" : `共 ${zip.count} 组`))
+      ));
+    }
+
+    const sampleRows = (outInfo ? outInfo.rows : expanded.rows).slice(0, isGuided ? 6 : 3);
+    if (sampleRows.length) {
+      box.appendChild(el("span", { class: "muted", style: { fontSize: "11px" } }, `预览组合 (${(outInfo ? outInfo.count : expanded.count)} 项)：`));
+      const ol = el("ol", { class: "pc-match-examples" });
+      sampleRows.forEach((row, idx) => {
+        const li = el("li", null, el("span", { class: "muted mono" }, `${idx + 1}.`));
+        const valsWrap = el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap", minWidth: "0" } });
+        Object.keys(PARAM_LABELS).forEach((fk) => {
+          if (!hasOwn(row, fk)) return;
+          const info = formatValueSummary(fk, row[fk]);
+          if (!info.text) return;
+          valsWrap.appendChild(el("span", { style: { display: "inline-flex", alignItems: "center", gap: "3px" } },
+            info.img
+              ? (info.local
+                  ? bindLocalImgFallback(el("img", { src: localImg(info.img), alt: "" }), { compact: true })
+                  : bindRemoteImgRetry(el("img", { src: packImg(info.img), alt: "" })))
+              : null,
+            info.text.slice(0, 26)
+          ));
+        });
+        li.appendChild(valsWrap);
+        ol.appendChild(li);
+      });
+      box.appendChild(ol);
+    }
+    return box;
+  }
+
+  // ==================== Node Card Renderer ====================
+  function duplicateNode(node) {
+    const copy = cloneData(node);
+    copy.id = uid(node.type);
+    copy.x = Math.round((node.x || 40) + 36);
+    copy.y = Math.round((node.y || 40) + 36);
+    if (copy.type === "output") delete copy.runId;
+    if (copy.type === "copy") copy.result = null;
+    if (copy.type === "post") { copy.postId = ""; copy.postSig = ""; copy.preview = null; copy.textConflict = false; }
+    if (copy.type === "batch_runner" || copy.type === "novel_director") copy.batchId = "";
+    state.graph.nodes.push(copy);
+    state.selectedId = copy.id;
+    recordEdit(true);
+    toast("已复制节点");
+  }
+
+  function renderNodeCard(node, guidedMode = false) {
+    try {
+      return renderNodeCardInner(node, guidedMode);
+    } catch (err) {
+      console.error("[canvas] renderNodeCard failed:", node, err);
+      const fallbackCard = el("section", {
+        class: "pc-node",
+        dataset: { card: node?.id || uid("err") },
+        style: guidedMode ? {} : { left: `${node?.x || 36}px`, top: `${node?.y || 36}px` },
+      },
+        el("header", null,
+          el("strong", null, nodeShortName(node)),
+          el("div", { class: "pc-node-head-acts" },
+            el("button", {
+              type: "button",
+              class: "icon-btn",
+              style: { width: "24px", height: "24px" },
+              title: "移除异常节点",
+              onClick: (e) => {
+                e.stopPropagation();
+                state.graph.nodes = state.graph.nodes.filter((n) => n.id !== node?.id);
+                state.graph.edges = state.graph.edges.filter((ed) => ed.from !== node?.id && ed.to !== node?.id);
+                recordEdit(true);
+              },
+            }, "×")
+          )
+        ),
+        el("div", { class: "pc-node-body" },
+          el("div", { class: "badge badge-warn", style: { whiteSpace: "normal", lineHeight: "1.45" } },
+            `节点数据格式已自动隔离（${err?.message || "渲染异常"}），可移除后重新添加`
+          )
+        )
+      );
+      return fallbackCard;
+    }
+  }
+
+  function renderNodeCardInner(node, guidedMode = false) {
+    const titleText = node.type === "reference" ? (node.title || "参考图")
+      : node.type === "parameters" ? "出图参数"
+      : node.type === "parameter" ? (PARAM_LABELS[node.parameter] || node.parameter)
+      : node.type === "combine" ? "参数组合"
+      : node.type === "copy" ? (node.title || "文案生成")
+      : node.type === "post" ? (node.title || "笔记")
+      : node.type === "persona" ? (node.title || "博主身份")
+      : node.type === "topics" ? (node.title || "批量选题清单")
+      : node.type === "batch_runner" ? (node.title || "轮询出图 + 文案")
+      : node.type === "novel_book" ? (node.title || "小说导入与管理")
+      : node.type === "novel_source" ? (node.title || "本章原文与分集")
+      : node.type === "novel_bible" ? (node.title || "角色与场景设定")
+      : node.type === "novel_director" ? (node.title || "漫画推文导演台")
+      : node.type === "novel_video" ? (node.title || "漫剧视频合成")
+      : "批量出图";
+
+    const typeCls = node.type === "parameters" ? " pc-parameter-group"
+      : node.type === "reference" ? " pc-reference-node"
+      : node.type === "output" ? " pc-output-node"
+      : node.type === "copy" ? " pc-copy-node"
+      : node.type === "post" ? " pc-post-node"
+      : node.type === "persona" ? " pc-xhs-persona-node"
+      : node.type === "topics" ? " pc-xhs-topics-node"
+      : node.type === "batch_runner" ? " pc-xhs-batch-node"
+      : node.type === "novel_book" ? " pc-novel-book-node"
+      : node.type === "novel_source" ? " pc-novel-source-node"
+      : node.type === "novel_bible" ? " pc-novel-bible-node"
+      : node.type === "novel_director" ? " pc-novel-director-node"
+      : node.type === "novel_video" ? " pc-novel-video-node"
+      : "";
+
+    let execState = novelPromo?.getNodeExecutionState ? novelPromo.getNodeExecutionState(node) : null;
+    if (!execState && node.type === "batch_runner" && node.batchId) {
+      const bLive = xhsBatch?.getBatchDetail?.(node.batchId);
+      if (bLive?.batch?.status === "running") {
+        const st = bLive.stats || {};
+        const p = st.totalImages > 0 ? Math.round(((st.doneImages || 0) / st.totalImages) * 100) : 0;
+        execState = { status: "executing", badge: st.totalImages > 0 ? `⚡ ${st.doneImages || 0}/${st.totalImages} 图` : "⚡ 运行中", pct: p };
+      } else if ((bLive?.stats?.doneImages || 0) > 0) {
+        execState = { status: "done", badge: `✓ ${bLive.stats.doneImages} 图` };
+      }
+    } else if (!execState && node.type === "output" && node.runId) {
+      const runObj = state.runsById.get(node.runId);
+      if (runObj && (runObj.status === "running" || runObj.status === "queued")) {
+        execState = { status: "executing", badge: "⚡ 生图中", pct: 0 };
+      } else if (runObj?.status === "done") {
+        execState = { status: "done", badge: "✓ 已出图" };
+      }
+    }
+    const comfyCls = execState?.status === "executing"
+      ? " is-comfy-executing"
+      : (execState?.status === "done" ? " is-comfy-done" : "");
+
+    const card = el("section", {
+      class: "pc-node" + typeCls + comfyCls + (guidedMode ? " pc-parameter-guided" : "") + (state.selectedId === node.id ? " is-selected" : ""),
+      dataset: { card: node.id },
+      style: guidedMode ? {} : { left: `${node.x || 36}px`, top: `${node.y || 36}px` },
+    });
+
+    if (!guidedMode) {
+      const hasIn = node.type === "output" || node.type === "combine" || node.type === "copy" || node.type === "post" || node.type === "topics" || node.type === "batch_runner" || node.type === "novel_source" || node.type === "novel_bible" || node.type === "novel_director" || node.type === "novel_video";
+      const hasOut = node.type !== "post" && node.type !== "batch_runner" && node.type !== "novel_video";
+      if (hasIn) {
+        let suppressInClick = false;
+        const inPort = el("button", {
+          type: "button",
+          class: "pc-port pc-port-in" + (state.graph.edges.some((e) => e.to === node.id) ? " is-linked" : ""),
+          dataset: { port: "in", node: node.id },
+          title: "输入锚点：按住向左拖线快速接入上游节点，或点击完成连线",
+          "aria-label": `${titleText}输入锚点`,
+          onClick: (e) => {
+            e.stopPropagation();
+            if (suppressInClick) { suppressInClick = false; return; }
+            if (!state.connectFrom) return toast("请先从上游节点右侧输出圆点拖线，或按住此圆点向左拖出上游节点");
+            const err = canConnect(state.connectFrom, node.id);
+            if (err) return toast(err);
+            state.graph.edges.push({ id: uid("edge"), from: state.connectFrom, to: node.id });
+            state.connectFrom = "";
+            novelPromo?.syncBookPipelineDownstream?.();
+            recordEdit(true);
+          },
+        }, el("span"));
+
+        inPort.addEventListener("pointerdown", (e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          closeCtxMenu();
+          const sx = e.clientX;
+          const sy = e.clientY;
+          dragWireState = { nodeId: node.id, direction: "in", startX: sx, startY: sy, curX: 0, curY: 0, active: false };
+          const onMove = (me) => {
+            if (!dragWireState) return;
+            if (!dragWireState.active && Math.hypot(me.clientX - sx, me.clientY - sy) > 5) {
+              dragWireState.active = true;
+              state.connectFrom = "";
+              updatePortsHighlight();
+            }
+            if (dragWireState.active) {
+              const wp = clientToWorld(me.clientX, me.clientY);
+              dragWireState.curX = wp.x;
+              dragWireState.curY = wp.y;
+              drawPreviewWire();
+            }
+          };
+          const onUp = (ue) => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            if (dragWireState?.active) {
+              suppressInClick = true;
+              const targetId = findSnappedPort(ue.clientX, ue.clientY, node.id, "out");
+              const dropWp = clientToWorld(ue.clientX, ue.clientY);
+              dragWireState = null;
+              if (targetId && !canConnect(targetId, node.id)) {
+                state.graph.edges.push({ id: uid("edge"), from: targetId, to: node.id });
+                novelPromo?.syncBookPipelineDownstream?.();
+                recordEdit(true);
+              } else {
+                const boardRect = scrollBoard.getBoundingClientRect();
+                const inBoard = ue.clientX >= boardRect.left && ue.clientX <= boardRect.right && ue.clientY >= boardRect.top && ue.clientY <= boardRect.bottom;
+                if (inBoard) {
+                  openWireConnectMenu(node, "in", ue.clientX, ue.clientY, dropWp.x, dropWp.y);
+                } else {
+                  drawEdges();
+                  updatePortsHighlight();
+                }
+              }
+            } else {
+              dragWireState = null;
+            }
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
+        });
+        card.appendChild(inPort);
+      }
+      if (hasOut) {
+        let suppressClick = false;
+        const outPort = el("button", {
+          type: "button",
+          class: "pc-port pc-port-out" + (state.graph.edges.some((e) => e.from === node.id) ? " is-linked" : ""),
+          dataset: { port: "out", node: node.id },
+          title: "输出锚点：拖线到空白处松手快速接入下游节点，或拖到目标圆点连线",
+          "aria-label": `${titleText}输出锚点`,
+          onClick: (e) => {
+            e.stopPropagation();
+            if (suppressClick) { suppressClick = false; return; }
+            state.connectFrom = state.connectFrom === node.id ? "" : node.id;
+            updatePortsHighlight();
+          },
+        }, el("span"));
+
+        // Drag-to-wire with live Bezier preview + quick-connect menu on empty drop (#155, #267)
+        outPort.addEventListener("pointerdown", (e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          closeCtxMenu();
+          const sx = e.clientX;
+          const sy = e.clientY;
+          dragWireState = { nodeId: node.id, fromId: node.id, direction: "out", startX: sx, startY: sy, curX: 0, curY: 0, active: false };
+          const onMove = (me) => {
+            if (!dragWireState) return;
+            if (!dragWireState.active && Math.hypot(me.clientX - sx, me.clientY - sy) > 5) {
+              dragWireState.active = true;
+              state.connectFrom = "";
+              updatePortsHighlight();
+            }
+            if (dragWireState.active) {
+              const wp = clientToWorld(me.clientX, me.clientY);
+              dragWireState.curX = wp.x;
+              dragWireState.curY = wp.y;
+              drawPreviewWire();
+            }
+          };
+          const onUp = (ue) => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            if (dragWireState?.active) {
+              suppressClick = true;
+              const targetId = findSnappedInPort(ue.clientX, ue.clientY, node.id);
+              const dropWp = clientToWorld(ue.clientX, ue.clientY);
+              dragWireState = null;
+              if (targetId && !canConnect(node.id, targetId)) {
+                state.graph.edges.push({ id: uid("edge"), from: node.id, to: targetId });
+                novelPromo?.syncBookPipelineDownstream?.();
+                recordEdit(true);
+              } else {
+                const boardRect = scrollBoard.getBoundingClientRect();
+                const inBoard = ue.clientX >= boardRect.left && ue.clientX <= boardRect.right && ue.clientY >= boardRect.top && ue.clientY <= boardRect.bottom;
+                if (inBoard) {
+                  openWireConnectMenu(node, "out", ue.clientX, ue.clientY, dropWp.x, dropWp.y);
+                } else {
+                  drawEdges();
+                  updatePortsHighlight();
+                }
+              }
+            } else {
+              dragWireState = null;
+            }
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
+        });
+        card.appendChild(outPort);
+      }
+    }
+
+    const headTitleEl = (node.type === "reference" || node.type === "copy" || node.type === "post")
+      ? (() => {
+          const inp = el("input", {
+            type: "text",
+            class: "pc-node-title-in",
+            value: node.title || (node.type === "copy" ? "文案生成" : node.type === "post" ? "笔记" : "参考图"),
+            "aria-label": node.type === "copy" ? "文案节点名称" : node.type === "post" ? "笔记节点名称" : "参考图节点名称",
+          });
+          inp.addEventListener("input", () => { node.title = inp.value; recordEdit(false); });
+          return inp;
+        })()
+      : el("strong", null, titleText);
+
+    const execPillEl = execState?.badge
+      ? el("span", {
+          class: "pc-node-exec-pill " + (execState.status === "executing" ? "is-executing" : "is-done"),
+          title: execState.stage || execState.badge,
+        }, execState.badge)
+      : null;
+
+    const headActs = el("div", { class: "pc-node-head-acts" },
+      execPillEl,
+      !guidedMode
+        ? el("button", {
+            type: "button",
+            class: "icon-btn",
+            style: { width: "24px", height: "24px", fontSize: "12px" },
+            title: "复制节点",
+            "aria-label": `复制${titleText}`,
+            onClick: (e) => { e.stopPropagation(); duplicateNode(node); },
+          }, "❐")
+        : null,
+      el("button", {
+        type: "button",
+        class: "icon-btn",
+        style: { width: "24px", height: "24px" },
+        title: "移除节点",
+        "aria-label": `移除${titleText}`,
+        onClick: (e) => {
+          e.stopPropagation();
+          state.graph.nodes = state.graph.nodes.filter((n) => n.id !== node.id);
+          state.graph.edges = state.graph.edges.filter((ed) => ed.from !== node.id && ed.to !== node.id);
+          if (state.view === "guided" && !canGuide()) state.view = "free";
+          recordEdit(true);
+        },
+      }, "×")
+    );
+
+    const head = el("header", null, headTitleEl, headActs);
+
+    if (!guidedMode) {
+      head.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || e.target.closest("button, input")) return;
+        e.stopPropagation();
+        closeCtxMenu();
+        state.selectedId = node.id;
+        head.classList.add("is-dragging");
+        const sx = e.clientX, sy = e.clientY, ox = node.x || 0, oy = node.y || 0;
+        const onMove = (me) => {
+          node.x = Math.round(ox + (me.clientX - sx) / state.scale);
+          node.y = Math.round(oy + (me.clientY - sy) / state.scale);
+          card.style.left = `${node.x}px`;
+          card.style.top = `${node.y}px`;
+          drawEdges();
+        };
+        const onUp = () => {
+          head.classList.remove("is-dragging");
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          recordEdit(false);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+    }
+
+    const body = el("div", { class: "pc-node-body" });
+
+    if (node.type === "reference") {
+      const curMode = node.refMode === "variants" ? "variants" : "bundle";
+      body.appendChild(el("div", { class: "pc-ref-mode-row", role: "group", "aria-label": "参考图组合模式" },
+        el("button", {
+          type: "button",
+          class: "pc-ref-mode-btn",
+          "aria-pressed": String(curMode === "bundle"),
+          onClick: () => { node.refMode = "bundle"; recordEdit(true); },
+        }, el("strong", null, "固定组合"), el("span", null, "全部参考图同用于每张")),
+        el("button", {
+          type: "button",
+          class: "pc-ref-mode-btn",
+          "aria-pressed": String(curMode === "variants"),
+          onClick: () => { node.refMode = "variants"; recordEdit(true); },
+        }, el("strong", null, "候选轮换"), el("span", null, "每张图参与批量交叉"))
+      ));
+      body.appendChild(renderReferenceItemsEditor(node.refs || [], {
+        defaultRole: node.defaultRole || "角色长相",
+        defaultNote: node.defaultNote || "",
+        onChange: (next, shouldReRender) => {
+          node.refs = next;
+          recordEdit(shouldReRender);
+        },
+      }));
+      if (!(node.refs || []).length) {
+        body.appendChild(el("span", { class: "muted", style: { fontSize: "11px" } },
+          "💡 多个参考图节点连到同一出图/组合节点时，会自动合并为图 1、图 2 并按作用注入提示词。"
+        ));
+      }
+    } else if (node.type === "parameters") {
+      const order = (node.fieldOrder || Object.keys(node.fields || {})).filter((f) => hasOwn(node.fields || {}, f));
+      const activeField = order.includes(state.activeFieldTabs.get(node.id)) ? state.activeFieldTabs.get(node.id) : (order[0] || "prompt");
+      state.activeFieldTabs.set(node.id, activeField);
+
+      const tabsBar = el("div", { class: "pc-field-tabs" },
+        ...order.map((f) => {
+          const rawField = node.fields[f];
+          const fieldArr = Array.isArray(rawField) ? rawField : coerceCanvasParamFieldArray(f, rawField, catalog);
+          node.fields[f] = fieldArr;
+          const cnt = f === "refs"
+            ? fieldArr.reduce((acc, g) => acc + normalizeRefList(Array.isArray(g) ? g : [g]).length, 0)
+            : fieldArr.length;
+          return el("button", {
+            type: "button",
+            "aria-pressed": String(f === activeField),
+            onClick: () => { state.activeFieldTabs.set(node.id, f); renderWorkspace(); },
+          }, `${PARAM_LABELS[f] || f}${cnt > (f === "refs" ? 0 : 1) ? ` (${cnt})` : ""}`);
+        })
+      );
+
+      const avail = Object.keys(PARAM_LABELS).filter((f) => !order.includes(f));
+      if (avail.length) {
+        tabsBar.appendChild(el("details", { class: "pc-field-menu" },
+          el("summary", null, "＋ 参数"),
+          el("div", null,
+            ...avail.map((f) => el("button", {
+              type: "button",
+              onClick: () => {
+                node.fields[f] = [initialCandidate(f, catalog)];
+                node.fieldOrder = [...order, f];
+                state.activeFieldTabs.set(node.id, f);
+                recordEdit(true);
+              },
+            }, PARAM_LABELS[f]))
+          )
+        ));
+      }
+
+      tabsBar.appendChild(el("button", {
+        type: "button",
+        title: "从「我的配方」一键填入画风、图型与比例",
+        onClick: () => openApplyRecipeModal(node),
+      }, "📋 套用配方"));
+
+      body.appendChild(tabsBar);
+      if (hasOwn(node.fields || {}, "style1") || activeField === "style1") {
+        const recStrip = renderRecommendedStylesStrip(node, "node");
+        if (recStrip) body.appendChild(recStrip);
+      }
+      if (hasOwn(node.fields || {}, activeField)) {
+        body.appendChild(renderFieldEditor(node, activeField, node.fields[activeField]));
+        if (order.length > 1 && activeField !== "prompt") {
+          body.appendChild(el("button", {
+            type: "button",
+            class: "btn btn-sm",
+            style: { alignSelf: "flex-end" },
+            onClick: () => {
+              delete node.fields[activeField];
+              node.fieldOrder = order.filter((f) => f !== activeField);
+              recordEdit(true);
+            },
+          }, `移除「${PARAM_LABELS[activeField]}」`));
+        }
+      }
+      if (!guidedMode) body.appendChild(buildMatchingBlock(node));
+    } else if (node.type === "parameter") {
+      if (node.parameter === "style1") {
+        const recStrip = renderRecommendedStylesStrip(node, "node");
+        if (recStrip) body.appendChild(recStrip);
+      }
+      body.appendChild(renderFieldEditor(node, node.parameter, node.values || (node.values = [initialCandidate(node.parameter, catalog)])));
+    } else if (node.type === "combine") {
+      body.appendChild(buildMatchingBlock(node));
+    } else if (node.type === "output") {
+      const effModel = state.modelRef || node.modelRef || readModelPref("canvas", "image");
+      const repIn = el("input", { class: "input", type: "number", min: "1", max: "200", value: String(node.repeat ?? 1), style: { width: "70px" } });
+      repIn.addEventListener("input", () => { node.repeat = Math.max(1, Math.min(200, Number(repIn.value) || 1)); updateStatusAndSummaries(); recordEdit(false); });
+      const curRes = RESOLUTIONS.includes(node.resolution) ? node.resolution : "1k";
+      const resPills = el("div", { class: "pc-res-pills", role: "group", "aria-label": "分辨率" },
+        ...RESOLUTIONS.map((rv) => el("button", {
+          type: "button",
+          class: "btn btn-sm" + (curRes === rv ? " btn-primary" : ""),
+          onClick: () => { node.resolution = rv; recordEdit(true); },
+        }, rv.toUpperCase()))
+      );
+      const exp = expandOutputNode(node);
+      const hasRefs = exp.items.some((it) => Array.isArray(it.refs) && it.refs.length > 0);
+      const refWarn = hasRefs && customModelLacksRefFlag(effModel)
+        ? el("div", {
+            class: "badge badge-warn",
+            style: { whiteSpace: "normal", lineHeight: "1.45", fontSize: "11px" },
+          }, "⚠ 当前底部生图模型未标记支持参考图，若该接口不支持 /images/edits 多图上传，参考图可能不生效（可在底部切换官网模型或在设置确认）")
+        : null;
+
+      body.append(...[
+        el("div", { class: "row", style: { gap: "10px", justifyContent: "space-between", flexWrap: "wrap" } },
+          el("div", { class: "row", style: { gap: "6px" } }, el("span", { class: "muted" }, "分辨率"), resPills),
+          el("div", { class: "row", style: { gap: "5px" } }, el("span", { class: "muted" }, "张数"), repIn)
+        ),
+        el("div", { class: "badge" + (exp.error ? " badge-warn" : " badge-accent"), dataset: { outputSummary: node.id } }, exp.error || `预计输出 ${exp.count} 张 · ${curRes.toUpperCase()}`),
+        refWarn,
+        el("div", { class: "row", style: { flexWrap: "wrap", gap: "6px" } },
+          el("button", { type: "button", class: "btn btn-sm btn-primary", onClick: () => runOutputNode(node, false) }, "▶ 运行生成"),
+          el("button", { type: "button", class: "btn btn-sm", onClick: () => { state.outputNodeId = node.id; state.activePanel = "preview"; renderDrawer(); } }, "预览清单")
+        ),
+      ].filter(Boolean));
+
+      // Embedded Live Results & Result-to-Reference Loop inside Output Node (#155, #156)
+      const nodeRun = node.runId ? state.runsById.get(node.runId) : null;
+      if (nodeRun && Array.isArray(nodeRun.images) && nodeRun.images.length) {
+        const imgs = nodeRun.images;
+        const doneCnt = imgs.filter((im) => im.status === "done").length;
+        const failCnt = imgs.filter((im) => im.status === "failed").length;
+        const activeCnt = imgs.filter((im) => im.status === "queued" || im.status === "running").length;
+        const thumbs = el("div", { class: "pc-out-thumbs" });
+        imgs.slice(0, 6).forEach((im) => {
+          if (im.status === "done" && (im.thumb || im.path)) {
+            thumbs.appendChild(el("div", { class: "pc-out-thumb-card" },
+              bindLocalImgFallback(el("img", {
+                src: localImg(im.thumb || im.path),
+                alt: im.theme || "成品图",
+                title: "点击放大查看（支持缩放与左右翻页）",
+                onPointerdown: (e) => e.stopPropagation(),
+                onClick: (e) => { e.stopPropagation(); openRunImageLightbox(nodeRun, im, node); },
+              }), { fallbackSrc: im.thumb && im.path && im.thumb !== im.path ? localImg(im.path) : "", compact: true }),
+              el("span", { class: "pc-out-thumb-zoomhint", "aria-hidden": "true" }, "🔍 放大"),
+              el("button", {
+                type: "button",
+                class: "pc-out-thumb-refbtn",
+                title: "将此图转为新的参考图节点继续迭代",
+                onPointerdown: (e) => e.stopPropagation(),
+                onClick: (e) => { e.stopPropagation(); promoteImageToReferenceNode(im, node); },
+              }, "🔁 设参考")
+            ));
+          } else {
+            thumbs.appendChild(el("div", {
+              class: "pc-out-thumb-card",
+              title: im.status === "failed" ? (im.error || "生成失败，点击前往「作品」查看详情") : "",
+              onClick: im.status === "failed" ? () => ctx.go("works", { openRun: nodeRun.id }) : null,
+              style: im.status === "failed" ? { cursor: "pointer", borderColor: "var(--err)" } : {},
+            },
+              el("span", {
+                class: im.status === "failed" ? "" : "muted",
+                style: { fontSize: "10.5px", textAlign: "center", padding: "4px", color: im.status === "failed" ? "var(--err)" : "" },
+              },
+                im.status === "failed" ? "失败（去作品查看）" : im.status === "running" ? "绘制中…" : "排队中"
+              )
+            ));
+          }
+        });
+        body.appendChild(el("div", { class: "pc-out-results" },
+          el("div", { class: "pc-out-results-head" },
+            el("span", null, activeCnt > 0 ? `绘制中 ${doneCnt}/${imgs.length}` : `最近结果 ${doneCnt}/${imgs.length}${failCnt ? ` · 失败 ${failCnt}` : ""}`),
+            el("div", { class: "row", style: { gap: "4px" } },
+              el("button", {
+                type: "button",
+                class: "btn btn-sm",
+                style: { padding: "1px 6px", fontSize: "10.5px" },
+                title: "在文件管理器中打开图片存放目录",
+                onPointerdown: (e) => e.stopPropagation(),
+                onClick: (e) => { e.stopPropagation(); revealWorkPath({ runId: nodeRun.id }); },
+              }, "📂 目录"),
+              el("button", {
+                type: "button",
+                class: "btn btn-sm",
+                style: { padding: "1px 6px", fontSize: "10.5px" },
+                onPointerdown: (e) => e.stopPropagation(),
+                onClick: () => ctx.go("works", { openRun: nodeRun.id }),
+              }, "去作品查看 →")
+            )
+          ),
+          thumbs
+        ));
+      }
+    } else if (node.type === "copy") {
+      const curPlat = COPY_PLATFORMS.some((p) => p.id === node.platform) ? node.platform : "xiaohongshu";
+      const curTone = node.tone || "干货种草";
+      const copyExp = expandCopyNode(node);
+      const isBusy = state.copyRunningIds.has(node.id);
+
+      const platPills = el("div", { class: "pc-copy-pills", role: "group", "aria-label": "发布平台" },
+        ...COPY_PLATFORMS.map((p) => el("button", {
+          type: "button",
+          class: "pc-copy-pill",
+          "aria-pressed": String(curPlat === p.id),
+          onClick: () => {
+            const oldPlat = COPY_PLATFORMS.find((x) => x.id === curPlat);
+            node.platform = p.id;
+            if (!node.title || node.title === "文案生成" || (oldPlat && node.title === oldPlat.defaultTitle)) {
+              node.title = p.defaultTitle;
+            }
+            recordEdit(true);
+          },
+        }, p.label))
+      );
+
+      const tonePills = el("div", { class: "pc-copy-pills", role: "group", "aria-label": "文案风格" },
+        ...COPY_TONES.map((tn) => el("button", {
+          type: "button",
+          class: "pc-copy-pill",
+          "aria-pressed": String(curTone === tn),
+          onClick: () => { node.tone = tn; recordEdit(true); },
+        }, tn))
+      );
+
+      const skillCount = Array.isArray(node.skillIds) ? node.skillIds.length : 0;
+      const skillBtn = el("button", {
+        type: "button",
+        class: "btn btn-sm" + (skillCount ? " btn-primary" : ""),
+        title: "可选挂载已安装写作 Skill（如去 AI 味、小红书爆款公式等）",
+        onClick: () => {
+          openSharedSkillPickerModal({
+            title: "选择文案写作 Skill",
+            selectedIds: Array.isArray(node.skillIds) ? node.skillIds : [],
+            onChange: (ids) => {
+              node.skillIds = ids;
+              recordEdit(true);
+            },
+          });
+        },
+      }, skillCount ? `⚡ Skill (${skillCount})` : "⚡ Skill");
+
+      const reqIn = el("input", {
+        type: "text",
+        class: "input",
+        style: { fontSize: "12px" },
+        value: node.requirement || "",
+        placeholder: "补充文案要求（选填，如：面向零基础新手、口语像朋友分享）…",
+        "aria-label": "补充文案要求",
+      });
+      reqIn.addEventListener("input", () => { node.requirement = reqIn.value; recordEdit(false); });
+
+      body.append(
+        platPills,
+        tonePills,
+        reqIn,
+        el("div", {
+          class: "badge" + (copyExp.error ? " badge-warn" : " badge-accent"),
+          dataset: { copySummary: node.id },
+        }, copyExp.error || `已接入 ${copyExp.count} 页分镜主题 · 将同步生成标题、正文与标签`),
+        el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap", alignItems: "center" } },
+          el("button", {
+            type: "button",
+            class: "btn btn-sm btn-primary",
+            disabled: isBusy,
+            onClick: () => runCopyNode(node),
+          }, isBusy ? "⏳ 正在撰写文案…" : (node.result ? "↻ 重新生成文案" : "✨ 生成文案")),
+          skillBtn
+        )
+      );
+
+      if (node.result && typeof node.result === "object") {
+        const res = node.result;
+        const titles = Array.isArray(res.titles) && res.titles.length ? res.titles : [""];
+        const selIdx = Math.max(0, Math.min(titles.length - 1, Number(res.selectedTitleIdx || 0)));
+        res.selectedTitleIdx = selIdx;
+        const activeTitle = typeof res.activeTitle === "string" && res.activeTitle ? res.activeTitle : (titles[selIdx] || "");
+        res.activeTitle = activeTitle;
+
+        const titleInput = el("input", {
+          type: "text",
+          class: "input",
+          style: { fontSize: "12.5px", fontWeight: "600" },
+          value: activeTitle,
+          "aria-label": "当前选中标题",
+        });
+        titleInput.addEventListener("input", () => {
+          res.activeTitle = titleInput.value;
+          recordEdit(false);
+        });
+
+        const titleChips = titles.length > 1
+          ? el("div", { class: "pc-copy-titles", role: "group", "aria-label": "备选标题" },
+              ...titles.map((t, idx) => el("button", {
+                type: "button",
+                class: "pc-copy-title-chip",
+                "aria-pressed": String(idx === selIdx),
+                onClick: () => {
+                  res.selectedTitleIdx = idx;
+                  res.activeTitle = t;
+                  recordEdit(true);
+                },
+              }, `${idx + 1}. ${t}`))
+            )
+          : null;
+
+        const bodyTa = el("textarea", {
+          class: "textarea",
+          rows: "6",
+          style: { minHeight: "120px", fontSize: "12px", lineHeight: "1.55" },
+          "aria-label": "生成文案正文",
+        });
+        bodyTa.value = String(res.content || "");
+        bodyTa.addEventListener("input", () => {
+          res.content = bodyTa.value;
+          recordEdit(false);
+        });
+
+        const tags = Array.isArray(res.tags) ? res.tags.filter(Boolean) : [];
+        const tagsRow = tags.length
+          ? el("div", { class: "pc-copy-tags" }, ...tags.map((tg) => el("span", { class: "pc-copy-tag" }, `#${String(tg).replace(/^#+/, "")}`)))
+          : null;
+
+        const copyFullBtn = el("button", {
+          type: "button",
+          class: "btn btn-sm btn-primary",
+          onClick: () => {
+            const headLine = String(res.activeTitle || titles[selIdx] || "").trim();
+            const contentText = String(res.content || "").trim();
+            const tagLine = tags.map((tg) => `#${String(tg).replace(/^#+/, "")}`).join(" ");
+            const full = [headLine, contentText, tagLine].filter(Boolean).join("\n\n");
+            copyTextToClipboard(full).then(() => toast("已复制完整笔记（标题 + 正文 + 话题标签）"));
+          },
+        }, "📋 复制完整笔记");
+
+        const resultBox = el("div", { class: "pc-copy-result" });
+        resultBox.append(...[
+          el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center", gap: "6px" } },
+            el("strong", { style: { fontSize: "12px" } }, "生成结果"),
+            res.model ? el("span", { class: "muted mono", style: { fontSize: "10.5px" } }, String(res.model).slice(0, 26)) : null
+          ),
+          titleChips,
+          titleInput,
+          bodyTa,
+          tagsRow,
+          el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap" } },
+            copyFullBtn,
+            el("button", {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: isBusy,
+              onClick: () => runCopyNode(node),
+            }, "↻ 换一版")
+          ),
+        ].filter(Boolean));
+        body.appendChild(resultBox);
+      }
+      if (node.result && !postNodeFor(node)) {
+        body.appendChild(el("button", {
+          type: "button",
+          class: "btn btn-sm pc-post-compose",
+          title: "把这份文案和上游出图结果组成一篇可预览、导出的笔记",
+          onClick: () => composePostFrom(node),
+        }, "📕 组成笔记"));
+      }
+    } else if (node.type === "post") {
+      body.append(...renderPostNodeBody(node));
+    } else if (node.type === "persona") {
+      body.append(...xhsBatch.renderPersonaNodeBody(node));
+    } else if (node.type === "topics") {
+      body.append(...xhsBatch.renderTopicsNodeBody(node));
+    } else if (node.type === "batch_runner") {
+      body.append(...xhsBatch.renderBatchRunnerNodeBody(node));
+    } else if (node.type === "novel_book") {
+      body.append(...novelPromo.renderNovelBookNodeBody(node));
+    } else if (node.type === "novel_source") {
+      body.append(...novelPromo.renderNovelSourceNodeBody(node));
+    } else if (node.type === "novel_bible") {
+      body.append(...novelPromo.renderNovelBibleNodeBody(node));
+    } else if (node.type === "novel_director") {
+      body.append(...novelPromo.renderNovelDirectorNodeBody(node));
+    } else if (node.type === "novel_video") {
+      body.append(...novelPromo.renderNovelVideoNodeBody(node));
+    }
+    if (node.type === "output" && node.runId && !postNodeFor(node) && state.graph.nodes.some((n) => n.type === "copy" && n.result)) {
+      body.appendChild(el("button", {
+        type: "button",
+        class: "btn btn-sm pc-post-compose",
+        title: "把这组图和文案组成一篇可预览、导出的笔记",
+        onClick: () => composePostFrom(node),
+      }, "📕 组成笔记"));
+    }
+
+    if (execState?.status === "executing") {
+      const hasPct = Number(execState.pct) > 0 && Number(execState.pct) < 100;
+      const execRailEl = el("div", { class: "pc-node-exec-rail", "aria-hidden": "true" },
+        el("div", {
+          class: "pc-node-exec-rail-fill" + (hasPct ? "" : " is-indeterminate"),
+          style: hasPct ? { width: `${Math.min(99, Math.max(6, Number(execState.pct)))}%` } : {},
+        })
+      );
+      card.append(head, execRailEl, body);
+    } else {
+      card.append(head, body);
+    }
+    return card;
+  }
+
+  // ==================== Post (笔记) Node (#165) ====================
+  // A post node never calls a model: it gathers the done images of upstream
+  // output nodes (in wire order) plus one copy result and upserts a draft in
+  // Works → 笔记. The node only keeps postId + a signature of its inputs.
+  function postNodeFor(node) {
+    return state.graph.nodes.find((n) => n.type === "post"
+      && state.graph.edges.some((e) => e.from === node.id && e.to === n.id)) || null;
+  }
+
+  function postUpstream(post) {
+    const ups = state.graph.edges
+      .filter((e) => e.to === post.id)
+      .map((e) => state.graph.nodes.find((n) => n.id === e.from))
+      .filter(Boolean);
+    return {
+      outputs: ups.filter((n) => n.type === "output"),
+      copyNode: ups.find((n) => n.type === "copy") || null,
+    };
+  }
+
+  function wirePostNode(post, preferCopy = null) {
+    const outs = state.graph.nodes.filter((n) => n.type === "output");
+    const copyNode = preferCopy
+      || state.graph.nodes.find((n) => n.type === "copy" && n.result)
+      || state.graph.nodes.find((n) => n.type === "copy");
+    [...outs, copyNode].filter(Boolean).forEach((src) => {
+      if (!canConnect(src.id, post.id)) state.graph.edges.push({ id: uid("edge"), from: src.id, to: post.id });
+    });
+  }
+
+  function composePostFrom(node) {
+    addNodeOfType("post");
+    const post = state.graph.nodes.find((n) => n.id === state.selectedId && n.type === "post");
+    if (!post) return;
+    if (node.type === "copy") {
+      state.graph.edges = state.graph.edges.filter((e) => !(e.to === post.id && state.graph.nodes.find((n) => n.id === e.from)?.type === "copy"));
+      state.graph.edges.push({ id: uid("edge"), from: node.id, to: post.id });
+      recordEdit(true);
+    }
+    syncPostNodes({ force: true, onlyId: post.id });
+  }
+
+  async function ensureRunLoaded(runId) {
+    if (!runId) return null;
+    const cached = state.runsById.get(runId);
+    if (cached && Array.isArray(cached.images)) return cached;
+    try {
+      const detail = await api("GET", `/api/works/${encodeURIComponent(runId)}`);
+      if (detail?.run) {
+        const runObj = { ...detail.run, images: detail.run.images || detail.images || [] };
+        state.runsById.set(runObj.id, runObj);
+        return runObj;
+      }
+    } catch {}
+    return null;
+  }
+
+  async function collectPostInputs(post) {
+    const { outputs, copyNode } = postUpstream(post);
+    const images = [];
+    let active = 0;
+    for (const o of outputs) {
+      const run = await ensureRunLoaded(o.runId);
+      if (!run) continue;
+      const imgs = [...(run.images || [])].sort((a, b) => (a.idx || 0) - (b.idx || 0));
+      imgs.forEach((im) => {
+        if (im.status === "queued" || im.status === "running") active++;
+        if (im.status === "done" && im.path) images.push({ runId: run.id, imageId: im.id });
+      });
+    }
+    const r = copyNode?.result;
+    const copy = r ? {
+      titles: Array.isArray(r.titles) ? r.titles : [],
+      activeTitle: String(r.activeTitle || ""),
+      content: String(r.content || ""),
+      tags: Array.isArray(r.tags) ? r.tags : [],
+    } : null;
+    return { outputs, copyNode, images, copy, active };
+  }
+
+  let postSyncTimer = null;
+  function schedulePostSync() {
+    clearTimeout(postSyncTimer);
+    postSyncTimer = setTimeout(() => syncPostNodes(), 500);
+  }
+
+  const postSyncing = new Set();
+  async function syncPostNodes({ force = false, onlyId = "", overwriteText = false } = {}) {
+    const posts = state.graph.nodes.filter((n) => n.type === "post" && (!onlyId || n.id === onlyId));
+    let changed = false;
+    for (const post of posts) {
+      if (postSyncing.has(post.id)) continue;
+      const inp = await collectPostInputs(post);
+      if (!inp.images.length && !inp.copy) {
+        if (force) toast("笔记节点还没有可用的出图结果或文案，请先运行上游节点");
+        continue;
+      }
+      if (inp.active > 0 && !force) continue; // wait until the batch finishes
+      const sig = JSON.stringify({ i: inp.images.map((x) => x.imageId), c: inp.copy });
+      if (!force && !overwriteText && post.postId && sig === post.postSig) continue;
+      postSyncing.add(post.id);
+      try {
+        const res = await api("POST", "/api/posts/assemble", {
+          postId: post.postId || "",
+          canvasId: state.docId || "",
+          nodeId: post.id,
+          platform: inp.copyNode?.platform || post.platform || "xiaohongshu",
+          images: inp.images,
+          copy: inp.copy,
+          overwriteText,
+        });
+        const p = res.post || {};
+        const resolved = p.resolvedImages || [];
+        const coverIm = resolved.find((im) => im.imageId === p.images?.[p.coverIndex]?.imageId) || resolved[0];
+        post.postId = p.id || post.postId;
+        post.postSig = sig;
+        post.textConflict = Boolean(res.textConflict);
+        post.preview = {
+          title: p.title || "",
+          cover: coverIm ? (coverIm.thumb || coverIm.path) : "",
+          count: resolved.length,
+          tags: (p.tags || []).slice(0, 3),
+        };
+        changed = true;
+        if (force || overwriteText) toast(overwriteText ? "已用画布最新文案覆盖笔记" : "笔记草稿已更新，可在 作品 → 笔记 中预览");
+      } catch (e) {
+        if (force) toast(e.message || "组成笔记失败");
+      } finally {
+        postSyncing.delete(post.id);
+      }
+    }
+    if (changed) {
+      // Bookkeeping only: keep it out of undo history but mark the canvas dirty.
+      state.dirty = true;
+      state.lastSnapshot = JSON.stringify({ name: state.name, graph: state.graph });
+      renderWorkspace();
+    }
+  }
+
+  async function openPostFromNode(post) {
+    if (!post.postId) {
+      await syncPostNodes({ force: true, onlyId: post.id });
+      if (!post.postId) return;
+    }
+    if (state.dirty) await saveCanvas();
+    ctx.go("works", { tab: "posts", openPost: post.postId });
+  }
+
+  function renderPostNodeBody(node) {
+    const { outputs, copyNode } = postUpstream(node);
+    const parts = [];
+    const pv = node.preview;
+    if (pv && (pv.cover || pv.title)) {
+      parts.push(el("button", {
+        type: "button",
+        class: "pc-post-preview",
+        title: "打开笔记预览",
+        onClick: () => openPostFromNode(node),
+      },
+        pv.cover
+          ? bindLocalImgFallback(el("img", { src: localImg(pv.cover), alt: pv.title || "笔记封面", loading: "lazy" }), { compact: true })
+          : el("div", { class: "pc-post-preview-empty" }, "暂无图片"),
+        el("div", { class: "pc-post-preview-meta" },
+          el("strong", null, pv.title || "（还没有标题）"),
+          el("span", { class: "muted" }, `共 ${pv.count || 0} 图`),
+          pv.tags?.length ? el("span", { class: "pc-post-preview-tags" }, pv.tags.map((t) => "#" + t).join(" ")) : null
+        )
+      ));
+    } else {
+      parts.push(el("div", { class: "pc-post-empty muted" }, "上游出图与文案完成后，会自动组成一篇笔记草稿"));
+    }
+    parts.push(el("div", {
+      class: "badge" + (outputs.length && copyNode ? " badge-accent" : " badge-warn"),
+    }, `已接入 ${outputs.length} 组出图 · ${copyNode ? "文案 ✓" : "未连接文案"}`));
+    if (node.textConflict) {
+      parts.push(el("div", { class: "pc-post-conflict" },
+        el("span", null, "笔记里的文字已手动修改，画布的新文案没有覆盖它。"),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm",
+          onClick: () => syncPostNodes({ onlyId: node.id, overwriteText: true }),
+        }, "用新文案覆盖")
+      ));
+    }
+    parts.push(el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap" } },
+      el("button", {
+        type: "button",
+        class: "btn btn-sm btn-primary",
+        onClick: () => openPostFromNode(node),
+      }, "📱 打开预览"),
+      el("button", {
+        type: "button",
+        class: "btn btn-sm",
+        disabled: postSyncing.has(node.id),
+        onClick: () => syncPostNodes({ force: true, onlyId: node.id }),
+      }, "↻ 更新笔记")
+    ));
+    return parts;
+  }
+
+
+  function findStyleTargetNode(preferredNode = null) {
+    if (preferredNode && (preferredNode.type === "parameters" || (preferredNode.type === "parameter" && preferredNode.parameter === "style1"))) {
+      return preferredNode;
+    }
+    return state.graph.nodes.find((n) => n.type === "parameters" && hasOwn(n.fields || {}, "style1"))
+      || state.graph.nodes.find((n) => n.type === "parameter" && n.parameter === "style1")
+      || state.graph.nodes.find((n) => n.type === "parameters")
+      || null;
+  }
+
+  function activeStyleCodesOfNode(node) {
+    const out = new Set();
+    if (!node) return out;
+    const rawList = node.type === "parameters"
+      ? (Array.isArray(node.fields?.style1) ? node.fields.style1 : [])
+      : (node.type === "parameter" && node.parameter === "style1" && Array.isArray(node.values) ? node.values : []);
+    for (const v of rawList) {
+      const code = typeof v === "object" && v ? String(v.style1 || "").trim() : String(v || "").trim();
+      if (code) out.add(code.toUpperCase());
+    }
+    return out;
+  }
+
+  function applyRecommendedStyleToCanvas(rec, mode = "replace", preferredNode = null) {
+    const target = findStyleTargetNode(preferredNode);
+    if (!target) {
+      toast("当前画布没有参数节点，请先添加参数卡");
+      return;
+    }
+    const styleId = String(rec?.id || "").trim();
+    if (!styleId) return;
+    const key = styleId.toUpperCase();
+    const label = rec?.name && rec.name !== styleId ? `${styleId} ${rec.name}` : styleId;
+
+    if (target.type === "parameters") {
+      if (!target.fields) target.fields = {};
+      if (!Array.isArray(target.fieldOrder)) target.fieldOrder = Object.keys(target.fields);
+      if (!target.fieldOrder.includes("style1")) target.fieldOrder.push("style1");
+      const cur = Array.isArray(target.fields.style1) ? [...target.fields.style1] : [];
+      if (mode === "append") {
+        const has = cur.some((v) => String(typeof v === "object" && v ? v.style1 : v).trim().toUpperCase() === key);
+        if (has) {
+          toast(`「${label}」已在当前画风方案中`);
+          return;
+        }
+        target.fields.style1 = [...cur.filter(Boolean), styleId];
+        recordEdit(true);
+        if (state.activePanel === "assistant") renderDrawer();
+        toast(`已追加对比画风：${label}（共 ${target.fields.style1.length} 种画风）`);
+        return;
+      }
+      target.fields.style1 = [styleId];
+      recordEdit(true);
+      if (state.activePanel === "assistant") renderDrawer();
+      toast(`已应用推荐画风：${label}`);
+      return;
+    }
+
+    if (target.type === "parameter" && target.parameter === "style1") {
+      const cur = Array.isArray(target.values) ? [...target.values] : [];
+      if (mode === "append") {
+        const has = cur.some((v) => String(typeof v === "object" && v ? v.style1 : v).trim().toUpperCase() === key);
+        if (has) {
+          toast(`「${label}」已在当前画风方案中`);
+          return;
+        }
+        target.values = [...cur.filter(Boolean), styleId];
+        recordEdit(true);
+        if (state.activePanel === "assistant") renderDrawer();
+        toast(`已追加对比画风：${label}（共 ${target.values.length} 种画风）`);
+        return;
+      }
+      target.values = [styleId];
+      recordEdit(true);
+      if (state.activePanel === "assistant") renderDrawer();
+      toast(`已应用推荐画风：${label}`);
+    }
+  }
+
+  function renderRecommendedStylesStrip(preferredNode = null, variant = "node") {
+    const recs = state.assistantRecommendedStyles || [];
+    if (!recs.length) return null;
+    if (variant === "node" && state.assistantRecBarDismissed) return null;
+
+    const target = findStyleTargetNode(preferredNode);
+    const activeCodes = activeStyleCodesOfNode(target);
+
+    if (variant === "drawer") {
+      return el("div", { class: "pc-ai-rec-panel" },
+        el("div", { class: "pc-ai-rec-head" },
+          el("span", { class: "studio-row-label", style: { margin: "0" } }, "✨ AI 推荐画风（点击一键切换）")
+        ),
+        el("div", { class: "pc-ai-rec-list" },
+          ...recs.map((rc) => {
+            const obj = catalog.styles.find((s) => String(s.number || "").toUpperCase() === String(rc.id || "").toUpperCase());
+            const imgPath = rc.image || obj?.image || "";
+            const displayName = rc.name || (obj ? resourceName(obj) : rc.id);
+            const isActive = activeCodes.has(String(rc.id || "").toUpperCase());
+            return el("div", { class: "pc-ai-rec-card" + (isActive ? " is-active" : "") },
+              el("div", { class: "pc-ai-rec-thumb" },
+                imgPath ? el("img", { src: packImg(imgPath), alt: displayName, loading: "lazy" }) : el("span", null, "🎨")
+              ),
+              el("div", { class: "pc-ai-rec-info" },
+                el("div", { class: "pc-ai-rec-title" },
+                  el("strong", null, `${rc.id} ${displayName}`),
+                  rc.locked ? el("span", { class: "badge badge-warn", style: { fontSize: "10px", padding: "0 5px" } }, "需解锁") : null
+                ),
+                rc.reason ? el("p", { class: "pc-ai-rec-reason" }, rc.reason) : null,
+                el("div", { class: "pc-ai-rec-acts" },
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-sm" + (isActive ? " btn-primary" : ""),
+                    onClick: () => applyRecommendedStyleToCanvas(rc, "replace", target),
+                  }, isActive ? "✓ 已应用" : "应用画风"),
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-sm",
+                    title: "追加到当前画风方案，用于多画风横评对比",
+                    onClick: () => applyRecommendedStyleToCanvas(rc, "append", target),
+                  }, "＋ 对比")
+                )
+              )
+            );
+          })
+        )
+      );
+    }
+
+    const activeRec = recs.find((rc) => activeCodes.has(String(rc.id || "").toUpperCase())) || recs[0];
+    return el("div", { class: "pc-rec-strip" },
+      el("div", { class: "pc-rec-strip-head" },
+        el("span", null, "✨ AI 推荐画风"),
+        el("button", {
+          type: "button",
+          class: "pc-rec-strip-close",
+          title: "收起节点内画风推荐（右侧 AI 助手中仍可查看）",
+          onClick: (e) => {
+            e.stopPropagation();
+            state.assistantRecBarDismissed = true;
+            renderWorkspace();
+          },
+        }, "×")
+      ),
+      el("div", { class: "pc-rec-chips" },
+        ...recs.slice(0, 3).map((rc) => {
+          const obj = catalog.styles.find((s) => String(s.number || "").toUpperCase() === String(rc.id || "").toUpperCase());
+          const imgPath = rc.image || obj?.image || "";
+          const displayName = rc.name || (obj ? resourceName(obj) : rc.id);
+          const isActive = activeCodes.has(String(rc.id || "").toUpperCase());
+          return el("div", {
+            class: "pc-rec-chip" + (isActive ? " is-active" : ""),
+            title: rc.reason ? `${rc.id} ${displayName}：${rc.reason}` : `${rc.id} ${displayName}`,
+          },
+            el("button", {
+              type: "button",
+              class: "pc-rec-chip-main",
+              onClick: (e) => {
+                e.stopPropagation();
+                applyRecommendedStyleToCanvas(rc, "replace", target);
+              },
+            },
+              imgPath ? el("img", { src: packImg(imgPath), alt: "", loading: "lazy" }) : el("span", { class: "pc-rec-chip-ph" }, "🎨"),
+              el("span", { class: "pc-rec-chip-text" },
+                el("strong", null, rc.id),
+                el("small", null, displayName)
+              )
+            ),
+            el("button", {
+              type: "button",
+              class: "pc-rec-chip-add",
+              title: "追加到画风方案用于对比",
+              onClick: (e) => {
+                e.stopPropagation();
+                applyRecommendedStyleToCanvas(rc, "append", target);
+              },
+            }, "＋")
+          );
+        })
+      ),
+      activeRec?.reason ? el("div", { class: "pc-rec-strip-reason" }, `${activeRec.id}：${activeRec.reason}`) : null
+    );
+  }
+
+  // ==================== Right Drawer (Preview Plan & Batch Progress) ====================
+  function syncDrawerTabs() {
+    clear(drawerTabsBar);
+    if (!state.activePanel || state.activePanel === "assistant") {
+      drawerTabsBar.hidden = true;
+      return;
+    }
+    const hasBatchRunner = state.graph.nodes.some((n) => n.type === "batch_runner" || n.type === "novel_director");
+    const isBatchOnly = hasBatchRunner && !state.graph.nodes.some((n) => n.type === "output");
+    const tabs = [];
+    if (hasBatchRunner) tabs.push({ id: "batch", label: "批跑进度" });
+    if (!isBatchOnly) tabs.push({ id: "preview", label: "预览清单" });
+
+    drawerTabsBar.hidden = tabs.length <= 1;
+    tabs.forEach((t) => {
+      drawerTabsBar.appendChild(el("button", {
+        type: "button",
+        role: "tab",
+        class: "pc-drawer-tab" + (state.activePanel === t.id ? " is-active" : ""),
+        "aria-selected": String(state.activePanel === t.id),
+        onClick: () => {
+          state.activePanel = t.id;
+          renderDrawer();
+        },
+      }, t.label));
+    });
+  }
+
+  async function renderDrawer() {
+    const validPanel = state.activePanel === "batch" || state.activePanel === "preview" || state.activePanel === "assistant";
+    if (!validPanel) {
+      state.activePanel = "";
+      drawerEl.hidden = true;
+      workspaceArea.classList.remove("has-drawer-open");
+      assistantBtn.classList.toggle("is-active", Boolean(state.onboardingActive && state.graph?.nodes?.length > 0));
+      resultsBtn.classList.remove("is-active");
+      resultsBtn.setAttribute("aria-expanded", "false");
+      return;
+    }
+    const isBatchOpen = state.activePanel === "batch";
+    drawerEl.hidden = false;
+    workspaceArea.classList.add("has-drawer-open");
+    assistantBtn.classList.toggle("is-active", Boolean(state.onboardingActive && state.graph?.nodes?.length > 0) || state.activePanel === "assistant");
+    resultsBtn.classList.toggle("is-active", isBatchOpen);
+    resultsBtn.setAttribute("aria-expanded", String(isBatchOpen));
+    syncDrawerTabs();
+    clear(drawerBody);
+
+    if (state.activePanel === "batch") {
+      await xhsBatch.renderBatchDrawer(drawerBody, drawerTitle);
+      return;
+    }
+
+    if (state.activePanel === "assistant") {
+      drawerTitle.textContent = "✨ AI 画布助手";
+      const promptIn = el("textarea", {
+        class: "textarea",
+        rows: "4",
+        style: { minHeight: "92px", fontSize: "12.5px", lineHeight: "1.5" },
+        placeholder: "描述你想做的图文或批量创作流程，例如：做一个小红书手冲咖啡避坑 6 图工作流，同时配好小红书文案节点…",
+      });
+      promptIn.value = state.assistantPrompt || "";
+      promptIn.addEventListener("input", () => { state.assistantPrompt = promptIn.value; });
+
+      const textPicker = createTextModelPicker(
+        modRes,
+        state.assistantModelRef || readModelPref("canvas", "text") || modRes.sceneModels?.canvas || modRes.defaultTextModel || "",
+        "canvas",
+        (val) => {
+          state.assistantModelRef = val;
+          writeModelPref("canvas", "text", val);
+        }
+      );
+      textPicker.el.style.maxWidth = "220px";
+
+      const chipsBox = el("div", { class: "pc-ai-chips" },
+        el("button", {
+          type: "button",
+          class: "pc-ai-chip",
+          style: { borderColor: "var(--accent)", background: "var(--accent-soft)" },
+          onClick: applyXhsBatchFactoryTemplate,
+        },
+          el("strong", null, "📕 小红书批量内容工厂（一键进入）"),
+          el("span", null, "设定博主身份 → AI 批量出选题（支持 .txt 导入保存）→ 风格单选/风格池/AI 决定 → 轮询出图+文 & 断点续跑")
+        ),
+        ...AI_STARTER_CHIPS.map((ch) => el("button", {
+          type: "button",
+          class: "pc-ai-chip",
+          onClick: () => {
+            state.assistantPrompt = ch.prompt;
+            promptIn.value = ch.prompt;
+            promptIn.focus();
+          },
+        }, el("strong", null, ch.title), el("span", null, ch.desc)))
+      );
+
+      const buildBtn = el("button", {
+        type: "button",
+        class: "btn btn-primary",
+        disabled: state.assistantBusy,
+        onClick: async () => {
+          const text = promptIn.value.trim();
+          if (!text) {
+            toast("请先输入想法，或点击上方场景快速填入");
+            promptIn.focus();
+            return;
+          }
+          state.assistantPrompt = text;
+          state.assistantBusy = true;
+          renderDrawer();
+          try {
+            const res = await api("POST", "/api/canvas/assistant", {
+              prompt: text,
+              modelRef: state.assistantModelRef || textPicker.value,
+            });
+            const nodes = res.nodes || res.raw?.nodes;
+            const edges = res.edges || res.raw?.edges;
+            if (!Array.isArray(nodes) || !nodes.length) {
+              toast("助手未能解析出节点图，请换个描述重试");
+              return;
+            }
+            state.docId = "";
+            resetCanvasRuntimeScope();
+            state.outputRelDir = "";
+            state.outputDir = "";
+            state.executed = false;
+            state.graph = ensurePostNode(normalizeGraphData({ nodes, edges }, catalog, recipes));
+            state.assistantRecommendedStyles = normalizeRecommendedStyles(
+              res.recommendedStyles || res.raw?.recommendedStyles,
+              catalog
+            );
+            state.assistantRecBarDismissed = false;
+            const firstOutAfterBuild = state.graph.nodes.find((n) => n.type === "output");
+            const builtExp = firstOutAfterBuild ? expandOutputNode(firstOutAfterBuild) : { items: [], count: 0 };
+            // AI Assistant replaces the entire workflow graph, so always refresh the
+            // canvas/series title to match the new workflow (#252).
+            const autoTitle = cleanCanvasTitleCandidate(res.title || res.raw?.title || "", 24)
+              || deriveCanvasRunTitle("", builtExp.items || [], [], text);
+            if (autoTitle) {
+              state.name = autoTitle;
+              state.nameManual = false;
+              state.autoTitlePromptSig = canvasItemsPromptSig(builtExp.items || []);
+            }
+            state.activePanel = "";
+            recordEdit(true);
+            setTimeout(fitView, 25);
+            const topRec = state.assistantRecommendedStyles[0];
+            const styleNote = topRec
+              ? `，推荐画风：${topRec.id}${topRec.name && topRec.name !== topRec.id ? ` ${topRec.name}` : ""}`
+              : "";
+            toast(builtExp.count > 0
+              ? `已自动搭建画布流程（预计输出 ${builtExp.count} 张）${styleNote}`
+              : `已自动搭建画布流程${styleNote}`);
+          } catch (e) {
+            toast(e.message || "AI 搭建失败");
+          } finally {
+            state.assistantBusy = false;
+            if (state.activePanel === "assistant") renderDrawer();
+          }
+        },
+      }, state.assistantBusy ? "⏳ AI 正在搭建节点…" : "✨ AI 自动搭建画布");
+
+      const drawerRecs = renderRecommendedStylesStrip(null, "drawer");
+      drawerBody.append(
+        el("p", { class: "pc-ai-drawer-intro" }, "说说你要做的单图海报、系列套图或小红书图文，AI 会自动帮你搭建节点、推荐匹配画风与文案；你也可以直接操作左侧画布手动连线。"),
+        el("span", { class: "studio-row-label" }, "常用场景一键填入"),
+        chipsBox,
+        el("span", { class: "studio-row-label" }, "你的需求描述"),
+        promptIn,
+        el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center", gap: "8px" } },
+          el("span", { class: "muted", style: { fontSize: "12px", flexShrink: "0" } }, "文字模型"),
+          textPicker.el
+        ),
+        buildBtn,
+        ...(drawerRecs ? [drawerRecs] : []),
+        el("div", { class: "row", style: { justifyContent: "space-between", gap: "6px", marginTop: "2px", flexWrap: "wrap" } },
+          el("button", { type: "button", class: "btn btn-sm", onClick: () => canvasArchitect.openOnboardingDialog() }, "💬 多轮共创向导"),
+          el("button", { type: "button", class: "btn btn-sm", onClick: openTemplatesModal }, "📐 浏览内置模板"),
+          el("button", { type: "button", class: "btn btn-sm", onClick: () => { state.activePanel = ""; renderDrawer(); } }, "手动搭建 →")
+        )
+      );
+      return;
+    }
+
+    if (state.activePanel === "preview") {
+      drawerTitle.textContent = "预览清单";
+      const copyNodes = state.graph.nodes.filter((n) => n.type === "copy");
+      if (copyNodes.length) {
+        const copyCard = el("div", { class: "card col", style: { padding: "9px 10px", gap: "4px" } },
+          el("strong", { style: { fontSize: "12.5px" } }, `📝 同步文案任务 (${copyNodes.length})`),
+          ...copyNodes.map((cn) => {
+            const ce = expandCopyNode(cn);
+            const platLabel = COPY_PLATFORMS.find((p) => p.id === cn.platform)?.label || "小红书";
+            return el("span", { class: "muted", style: { fontSize: "11.5px" } },
+              `${cn.title || "文案生成"} · ${platLabel} · ${cn.tone || "干货种草"} · ${ce.error || `接入 ${ce.count} 页分镜`}`
+            );
+          })
+        );
+        drawerBody.appendChild(copyCard);
+      }
+      const out = primaryOutputNode();
+      const exp = expandOutputNode(out);
+      if (exp.error || !exp.items.length) {
+        drawerBody.appendChild(el("p", { class: "badge badge-warn" }, exp.error || "暂无待生成组合"));
+        return;
+      }
+      const effModel = state.modelRef || out?.modelRef;
+      const effRes = RESOLUTIONS.includes(out?.resolution) ? out.resolution : "1k";
+      if (!state.selectedOrdinals.size || state.selectedOrdinals.size > exp.items.length) {
+        state.selectedOrdinals = new Set(exp.items.map((_, i) => i));
+      }
+
+      const quoteLine = el("div", { class: "badge", role: "status" }, "核对预计费用中…");
+      const selCount = state.selectedOrdinals.size;
+      const goBtn = el("button", {
+        type: "button",
+        class: "btn btn-primary",
+        disabled: selCount === 0,
+        onClick: () => runItems(exp.items.filter((_, i) => state.selectedOrdinals.has(i)), false, out),
+      }, `开始生成选中的 ${selCount} 张 (${effRes.toUpperCase()})`);
+
+      const listEl = el("div", { class: "pc-plan-list" });
+      exp.items.forEach((it, idx) => {
+        const chk = el("input", { type: "checkbox", checked: state.selectedOrdinals.has(idx) });
+        chk.addEventListener("change", () => {
+          if (chk.checked) state.selectedOrdinals.add(idx);
+          else state.selectedOrdinals.delete(idx);
+          renderDrawer();
+        });
+        const refRow = Array.isArray(it.refSpecs) && it.refSpecs.length
+          ? el("div", { class: "pc-plan-refs" },
+              ...it.refSpecs.map((rs, rIdx) => el("span", {
+                class: "pc-plan-ref-chip",
+                title: rs.note ? `${rs.role || "参考"}：${rs.note}` : (rs.role || rs.label || "参考图"),
+              },
+                bindLocalImgFallback(el("img", { src: localImg(rs.path), alt: "" }), { compact: true }),
+                `图${rIdx + 1}${rs.role ? `·${rs.role}` : ""}${rs.note ? `(${rs.note.slice(0, 12)}${rs.note.length > 12 ? "…" : ""})` : ""}`
+              ))
+            )
+          : null;
+        listEl.appendChild(el("label", { class: "pc-plan-item" },
+          chk,
+          el("div", { class: "col", style: { gap: "3px", minWidth: "0", flex: "1" } },
+            el("strong", null, `${idx + 1}. ${it.theme.slice(0, 48)}`),
+            el("span", { class: "muted" }, [it.style, it.style2, it.layout, it.ratio, it.color].filter(Boolean).join(" · ")),
+            refRow
+          )
+        ));
+      });
+
+      drawerBody.append(quoteLine, goBtn, listEl);
+
+      if (selCount > 0) {
+        api("POST", "/api/quote", { modelRef: effModel, resolution: effRes, count: selCount })
+          .then((q) => {
+            quoteLine.className = "badge " + (q.source === "provider" || q.freeCount > 0 ? "badge-ok" : "");
+            quoteLine.textContent = q.source === "provider"
+              ? `自带接口直出 · ${effRes.toUpperCase()} · 已选 ${selCount} 张`
+              : `已选 ${selCount} 张 (${effRes.toUpperCase()}) · 免费 ${q.freeCount || 0} 张 · 预计 ${money(q.totalCents)}`;
+          })
+          .catch(() => { quoteLine.textContent = `已选 ${selCount} / ${exp.items.length} 张 · ${effRes.toUpperCase()}`; });
+      }
+      return;
+    }
+  }
+
+  function updateStatusAndSummaries() {
+    if (document.activeElement !== titleIn) titleIn.value = state.name || "参数组合画布";
+    const statusText = state.dirty ? "有未保存改动（Ctrl+S 保存）" : (state.docId ? "已保存" : "新画布");
+    saveDot.classList.toggle("is-dirty", Boolean(state.dirty));
+    saveDot.classList.toggle("is-saved", Boolean(!state.dirty && state.docId));
+    saveDot.title = statusText;
+    saveDot.setAttribute("aria-label", statusText);
+    titleAiNameBtn.hidden = Boolean(state.onboardingActive);
+    titleSaveBtn.hidden = Boolean(state.onboardingActive);
+    titleSaveBtn.classList.toggle("is-dirty", Boolean(state.dirty || !state.docId));
+    titleSaveBtn.title = state.dirty ? "保存画布（有未保存改动 · Ctrl+S）" : "保存当前画布（Ctrl+S）";
+    titleDelBtn.hidden = Boolean(state.onboardingActive || !state.docId);
+    undoBtn.disabled = !state.undoStack.length;
+    redoBtn.disabled = !state.redoStack.length;
+    state.graph.nodes.filter((n) => n.type === "output").forEach((n) => {
+      const badge = findMountedCardEl(n.id)?.querySelector("[data-output-summary]");
+      if (badge) {
+        try {
+          const exp = expandOutputNode(n);
+          const curRes = RESOLUTIONS.includes(n.resolution) ? n.resolution : "1k";
+          badge.className = "badge" + (exp.error ? " badge-warn" : " badge-accent");
+          badge.textContent = exp.error || `预计输出 ${exp.count} 张 · ${curRes.toUpperCase()}`;
+        } catch (err) {
+          console.error("[canvas] expandOutputNode summary failed:", err);
+        }
+      }
+    });
+    state.graph.nodes.filter((n) => n.type === "copy").forEach((n) => {
+      const badge = findMountedCardEl(n.id)?.querySelector("[data-copy-summary]");
+      if (badge) {
+        try {
+          const ce = expandCopyNode(n);
+          badge.className = "badge" + (ce.error ? " badge-warn" : " badge-accent");
+          badge.textContent = ce.error || `已接入 ${ce.count} 页分镜主题 · 将同步生成标题、正文与标签`;
+        } catch (err) {
+          console.error("[canvas] expandCopyNode summary failed:", err);
+        }
+      }
+    });
+  }
+
+  function renderWorkspace() {
+    const onboarding = Boolean(state.onboardingActive);
+    headerBar.classList.toggle("is-onboarding", onboarding);
+    assistantBtn.hidden = onboarding;
+    runAllBtn.hidden = onboarding;
+    edgeActionsBar.hidden = onboarding || !state.selectedEdgeId;
+    bottomDock.classList.toggle("hidden", onboarding);
+    zoomPill.classList.toggle("hidden", onboarding);
+    helpWrap.classList.toggle("hidden", onboarding);
+
+    const hasBatchRunner = state.graph.nodes.some((n) => n.type === "batch_runner" || n.type === "novel_director");
+    const boundBatchIds = state.graph.nodes
+      .filter((n) => (n.type === "batch_runner" || n.type === "novel_director") && n.batchId)
+      .map((n) => n.batchId);
+    if (!hasBatchRunner) {
+      state.activeBatchId = "";
+      if (state.activePanel === "batch") state.activePanel = "";
+    } else if (state.activeBatchId && !boundBatchIds.includes(state.activeBatchId)) {
+      state.activeBatchId = boundBatchIds[0] || "";
+    }
+    const isBatchOnly = hasBatchRunner && !state.graph.nodes.some((n) => n.type === "output");
+    xhsBatch?.syncRecoverBannerVisibility?.();
+    resultsBtn.hidden = onboarding || !hasBatchRunner;
+    const batchRunning = hasBatchRunner && boundBatchIds.some((bid) => xhsBatch?.getBatchDetail?.(bid)?.batch?.status === "running");
+    resultsDotEl.hidden = !batchRunning;
+    runAllLabelEl.textContent = isBatchOnly ? "启动批跑" : "运行生成";
+
+    if (!state.materializing) {
+      applyTransform();
+      clear(nodesLayer);
+      state.graph.nodes.forEach((node) => nodesLayer.appendChild(renderNodeCard(node, false)));
+      drawEdges();
+      updatePortsHighlight();
+    }
+    canvasArchitect.paint();
+    if (novelPromo && typeof novelPromo.syncHeaderProjectSlot === "function") {
+      novelPromo.syncHeaderProjectSlot(novelProjectSlot);
+      if (onboarding) novelProjectSlot.hidden = true;
+    }
+    if (novelPromo && typeof novelPromo.syncPipelineStepperBar === "function") {
+      novelPromo.syncPipelineStepperBar(novelStepperBar, { hidden: onboarding || Boolean(state.materializing) });
+    }
+    updateStatusAndSummaries();
+    renderDrawer();
+  }
+
+  // ==================== Actions ====================
+  async function openCanvasDocById(docId) {
+    const cleanId = String(docId || "").trim();
+    if (!cleanId) return false;
+    if (state.docId === cleanId) return true;
+    if (state.dirty && state.docId) {
+      await saveCanvas({ silent: true, auto: true });
+    }
+    try {
+      const r = await api("GET", `/api/docs/canvas/${encodeURIComponent(cleanId)}`);
+      if (r?.doc) {
+        const parsedData = typeof r.doc.data === "string" ? JSON.parse(r.doc.data) : (r.doc.data || {});
+        const docProjDir = String(parsedData?.projectDir || "").trim();
+        const curIsDef = Boolean(projectState.active?.isDefault);
+        const curProj = curIsDef ? "" : activeProjectDirPath();
+        if (docProjDir.toLowerCase() !== curProj.toLowerCase()) {
+          const sel = await api("POST", "/api/canvas/projects/select", { dir: docProjDir }).catch(() => null);
+          if (sel?.projects) applyProjectsPayload(sel.projects);
+          if (Array.isArray(sel?.items)) docs = sel.items;
+          syncRecentBtnLabel();
+        }
+        loadDocObj(r.doc);
+        renderWorkspace();
+        hydrateLoadedCanvasRuntime();
+        setTimeout(fitView, 20);
+        toast(`已切换至「${r.doc.name || cleanId}」`);
+        return true;
+      }
+    } catch (err) {
+      toast(err?.message || "打开章节画布失败");
+    }
+    return false;
+  }
+  async function openContinuationCanvas({ name = "", graph = null, selectedId = "" } = {}) {
+    if (!graph || !Array.isArray(graph.nodes)) return false;
+    // Archive the current chapter canvas first so its episodes & outputs are safely preserved in 📂 打开 (#328).
+    await saveCanvas({ silent: true });
+    state.docId = "";
+    resetCanvasRuntimeScope();
+    state.projectDir = projectState.active && !projectState.active.isDefault ? String(projectState.active.dir || "").trim() : "";
+    state.outputRelDir = "";
+    state.outputDir = "";
+    state.executed = false;
+    state.name = String(name || "").trim() || "小说连载·续章";
+    state.nameManual = false;
+    state.autoTitlePromptSig = "";
+    state.onboardingActive = false;
+    state.materializing = false;
+    state.graph = graph;
+    state.selectedId = selectedId || "";
+    state.selectedEdgeId = "";
+    state.connectFrom = "";
+    state.dirty = false;
+    state.undoStack = [];
+    state.redoStack = [];
+    state.lastSnapshot = JSON.stringify({ name: state.name, graph: state.graph });
+    renderWorkspace();
+    await saveCanvas({ silent: true });
+    return true;
+  }
+
+  function newCanvas() {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+    }
+    canvasArchitect.resetForNewCanvas();
+    state.docId = "";
+    resetCanvasRuntimeScope();
+    state.projectDir = projectState.active && !projectState.active.isDefault ? String(projectState.active.dir || "").trim() : "";
+    state.outputRelDir = "";
+    state.outputDir = "";
+    state.executed = false;
+    state.name = "未命名画布";
+    state.nameManual = false;
+    state.autoTitlePromptSig = "";
+    state.fallbackStyle = "";
+    state.graph = emptyOnboardingGraph();
+    state.view = "free";
+    state.panX = 0;
+    state.panY = 0;
+    state.scale = 1;
+    state.selectedId = "";
+    state.selectedEdgeId = "";
+    state.connectFrom = "";
+    state.activePanel = "";
+    state.assistantPrompt = "";
+    state.assistantRecommendedStyles = [];
+    state.assistantRecBarDismissed = false;
+    state.dirty = false;
+    state.undoStack = [];
+    state.redoStack = [];
+    state.lastSnapshot = JSON.stringify({ name: state.name, graph: state.graph });
+    renderWorkspace();
+    canvasArchitect.paint({ focusInput: true });
+  }
+
+  function addNodeOfType(type, parameter = "", customPos = null, opts = {}) {
+    if (state.onboardingActive) {
+      state.onboardingActive = false;
+      state.materializing = false;
+    }
+    const existing = state.graph.nodes;
+    const x = customPos ? customPos.x : (existing.length
+      ? Math.round(existing.reduce((mx, n) => Math.max(mx, (n.x || 0) + (n.type === "parameters" ? 410 : 350)), 36))
+      : 36);
+    const y = customPos ? customPos.y : (existing.length ? Math.round(48 + ((existing.length - 1) % 3) * 44) : 48);
+    const id = uid(type === "reference" ? "ref" : type);
+    let node;
+    if (type === "reference") {
+      const refCount = existing.filter((n) => n.type === "reference").length;
+      node = {
+        id,
+        type: "reference",
+        title: refCount ? `参考图 ${refCount + 1}` : "参考图",
+        refMode: "bundle",
+        defaultRole: "角色长相",
+        defaultNote: "",
+        refs: [],
+        x,
+        y,
+      };
+    } else if (type === "parameters") {
+      node = {
+        id,
+        type: "parameters",
+        mode: "cartesian",
+        x,
+        y,
+        fieldOrder: ["prompt", "style1", "layout", "ratio"],
+        fields: { prompt: [""], style1: [initialCandidate("style1", catalog)], layout: [""], ratio: ["3:4"] },
+      };
+    } else if (type === "parameter") {
+      node = { id, type: "parameter", parameter, values: [initialCandidate(parameter, catalog)], x, y };
+    } else if (type === "combine") {
+      node = { id, type: "combine", mode: "cartesian", x, y };
+    } else if (type === "copy") {
+      const outNode = existing.find((n) => n.type === "output");
+      node = {
+        id,
+        type: "copy",
+        title: "小红书文案",
+        platform: "xiaohongshu",
+        tone: "干货种草",
+        requirement: "",
+        modelRef: "",
+        skillIds: [],
+        result: null,
+        x: customPos ? customPos.x : (outNode ? Math.round(outNode.x || 500) : x),
+        y: customPos ? customPos.y : (outNode ? Math.round((outNode.y || 120) + 310) : y),
+      };
+    } else if (type === "post") {
+      const outs = existing.filter((n) => n.type === "output" || n.type === "copy");
+      const rightMost = outs.reduce((mx, n) => Math.max(mx, (n.x || 0) + (n.type === "copy" ? 380 : 340)), 0);
+      node = {
+        id,
+        type: "post",
+        title: "小红书笔记",
+        platform: "xiaohongshu",
+        postId: "",
+        postSig: "",
+        textConflict: false,
+        preview: null,
+        x: customPos ? customPos.x : (outs.length ? Math.round(rightMost + 60) : x),
+        y: customPos ? customPos.y : (outs.length ? Math.round(Math.min(...outs.map((n) => n.y || 0)) + 120) : y),
+      };
+    } else if (type === "persona") {
+      node = normalizeXhsBatchNode({ id, type: "persona", title: "博主身份", x, y }, catalog);
+    } else if (type === "topics") {
+      node = normalizeXhsBatchNode({ id, type: "topics", title: "批量选题清单", x, y }, catalog);
+    } else if (type === "batch_runner") {
+      node = normalizeXhsBatchNode({ id, type: "batch_runner", title: "轮询出图 + 文案", x, y }, catalog);
+    } else if (type === "novel_book") {
+      node = normalizeNovelPromoNode({ id, type: "novel_book", title: "1. 小说导入与管理", x, y }, catalog);
+    } else if (type === "novel_source") {
+      const hasBook = existing.some((n) => n.type === "novel_book");
+      node = normalizeNovelPromoNode({ id, type: "novel_source", title: hasBook ? "2. 本章原文与分集" : "小说原作与分集", x, y }, catalog);
+    } else if (type === "novel_bible") {
+      const bkSrc = existing.find((n) => n.type === "novel_book");
+      const hasBook = Boolean(bkSrc);
+      const inheritedStyle = String(bkSrc?.style || "").trim();
+      node = normalizeNovelPromoNode({
+        id,
+        type: "novel_bible",
+        title: hasBook ? "3. 角色与场景设定" : "2. 角色与场景设定",
+        projectId: String(bkSrc?.projectId || ""),
+        novelTitle: String(bkSrc?.novelTitle || ""),
+        eraSpec: String(bkSrc?.eraSpec || ""),
+        style: inheritedStyle,
+        styleUserPicked: Boolean(inheritedStyle),
+        x,
+        y,
+      }, catalog);
+    } else if (type === "novel_director") {
+      const bkSrc = existing.find((n) => n.type === "novel_book");
+      const bibSrc = existing.find((n) => n.type === "novel_bible");
+      const hasBook = Boolean(bkSrc);
+      const inheritedStyle = String(bibSrc?.style || bkSrc?.style || "").trim();
+      node = normalizeNovelPromoNode({
+        id,
+        type: "novel_director",
+        title: hasBook ? "4. 漫画推文导演台" : "3. 漫画推文导演台",
+        style1: inheritedStyle,
+        styleUserPicked: Boolean(inheritedStyle && (bibSrc?.styleUserPicked || bkSrc?.styleUserPicked || bkSrc?.style)),
+        x,
+        y,
+      }, catalog);
+    } else if (type === "novel_video") {
+      const hasBook = existing.some((n) => n.type === "novel_book");
+      node = normalizeNovelPromoNode({ id, type: "novel_video", title: hasBook ? "5. 漫剧视频合成" : "4. 漫剧视频合成", x, y }, catalog);
+    } else {
+      node = { id, type: "output", mode: "cartesian", repeat: 1, resolution: "1k", x, y };
+    }
+    state.graph.nodes.push(node);
+    if (type === "post" && !customPos) wirePostNode(node);
+    if (type === "novel_book" && !customPos) {
+      const sDst = existing.find((n) => n.type === "novel_source");
+      if (sDst && !canConnect(id, sDst.id)) state.graph.edges.push({ id: uid("edge"), from: id, to: sDst.id });
+    }
+    if (type === "novel_source" && !customPos) {
+      const bkSrc = existing.find((n) => n.type === "novel_book");
+      if (bkSrc && !canConnect(bkSrc.id, id)) state.graph.edges.push({ id: uid("edge"), from: bkSrc.id, to: id });
+    }
+    if (type === "topics" && !customPos) {
+      const pSrc = existing.find((n) => n.type === "persona");
+      if (pSrc && !canConnect(pSrc.id, id)) state.graph.edges.push({ id: uid("edge"), from: pSrc.id, to: id });
+    }
+    if (type === "batch_runner" && !customPos) {
+      for (const srcType of ["persona", "topics", "reference"]) {
+        const src = existing.find((n) => n.type === srcType);
+        if (src && !canConnect(src.id, id)) state.graph.edges.push({ id: uid("edge"), from: src.id, to: id });
+      }
+    }
+    if (type === "novel_bible" && !customPos) {
+      const sSrc = existing.find((n) => n.type === "novel_source");
+      if (sSrc && !canConnect(sSrc.id, id)) state.graph.edges.push({ id: uid("edge"), from: sSrc.id, to: id });
+    }
+    if (type === "novel_video" && !customPos) {
+      const dSrc = existing.find((n) => n.type === "novel_director");
+      if (dSrc && !canConnect(dSrc.id, id)) state.graph.edges.push({ id: uid("edge"), from: dSrc.id, to: id });
+    }
+    if (type === "novel_director" && !customPos) {
+      for (const srcType of ["novel_source", "novel_bible", "reference"]) {
+        const src = existing.find((n) => n.type === srcType);
+        if (src && !canConnect(src.id, id)) state.graph.edges.push({ id: uid("edge"), from: src.id, to: id });
+      }
+    }
+    if (type === "copy" && !customPos) {
+      const src = existing.find((n) => n.type === "combine") || existing.find((n) => n.type === "parameters");
+      if (src && !canConnect(src.id, id)) {
+        state.graph.edges.push({ id: uid("edge"), from: src.id, to: id });
+      }
+    }
+    if (type.startsWith("novel_")) {
+      novelPromo?.syncBookPipelineDownstream?.();
+    }
+    state.selectedId = id;
+    if (!opts?.skipRecord) recordEdit(true);
+    return node;
+  }
+
+  function inferActiveCanvasFlavor() {
+    const nodes = Array.isArray(state.graph?.nodes) ? state.graph.nodes : [];
+    const nm = String(state.name || "");
+    if (nodes.some((n) => ["novel_book", "novel_source", "novel_bible", "novel_director", "novel_video"].includes(n.type)) || /小说|漫剧/.test(nm)) {
+      return "novel";
+    }
+    if (nodes.some((n) => ["persona", "topics", "batch_runner"].includes(n.type)) || /小红书/.test(nm)) {
+      return "xhs";
+    }
+    return "matrix";
+  }
+
+  function openAddNodeDialog() {
+    const activeFlavor = inferActiveCanvasFlavor();
+    let showAllNodes = false;
+    const flavorMeta = {
+      xhs: {
+        badge: "📕 当前：小红书批量图文工坊",
+        groups: ["小红书批量", "生成流程"],
+      },
+      novel: {
+        badge: "🎬 当前：小说漫剧推文工坊",
+        groups: ["小说推文", "生成流程"],
+      },
+      matrix: {
+        badge: "🧩 当前：自由参数矩阵工坊",
+        groups: ["生成流程", "小红书批量", "小说推文"],
+      },
+    }[activeFlavor];
+
+    const searchIn = el("input", { class: "input", type: "search", placeholder: "搜索任意节点，如：参考图、主题、画风、参数组合…" });
+    const scopeBar = el("div", { class: "canvas-node-scope-bar" });
+    const listBox = el("div", { class: "col", style: { gap: "6px", maxHeight: "52vh", overflowY: "auto" } });
+    const allGroups = ["小说推文", "小红书批量", "生成流程", "高级节点", "单项参数"];
+
+    const paint = () => {
+      clear(scopeBar);
+      clear(listBox);
+      const q = searchIn.value.trim().toLowerCase();
+      const visibleGroups = (q || showAllNodes) ? allGroups : flavorMeta.groups;
+      const hiddenCount = (q || showAllNodes)
+        ? 0
+        : NODE_MENU_ENTRIES.filter((it) => !visibleGroups.includes(it.group)).length;
+
+      scopeBar.append(
+        el("span", { class: "muted", style: { fontSize: "12px" } }, q ? "🔍 搜索全部 21 种画布节点" : `${flavorMeta.badge} · 已默认精简显示常用关联节点`),
+        !q ? el("button", {
+          type: "button",
+          class: "btn btn-sm",
+          onClick: () => {
+            showAllNodes = !showAllNodes;
+            paint();
+          },
+        }, showAllNodes ? "收起不相关高级节点" : `展开全部节点 (+${hiddenCount})`) : null
+      );
+
+      visibleGroups.forEach((grp) => {
+        const items = NODE_MENU_ENTRIES.filter((it) => it.group === grp && `${it.name} ${it.detail} ${it.parameter || ""}`.toLowerCase().includes(q));
+        if (!items.length) return;
+        listBox.appendChild(el("span", { class: "studio-row-label", style: { marginTop: "6px" } }, grp));
+        items.forEach((it) => {
+          listBox.appendChild(el("button", {
+            type: "button",
+            class: "card row",
+            style: { justifyContent: "space-between", padding: "9px 12px", textAlign: "left", cursor: "pointer" },
+            onClick: () => {
+              closeModal();
+              addNodeOfType(it.type, it.parameter || "");
+            },
+          },
+          el("div", { class: "col", style: { gap: "2px" } },
+            el("strong", null, it.name),
+            it.detail ? el("span", { class: "muted" }, it.detail) : null
+          ),
+          el("span", { class: "badge" }, "添加")));
+        });
+      });
+    };
+    searchIn.addEventListener("input", paint);
+    showModal("添加画布节点", el("div", { class: "col", style: { gap: "10px" } }, searchIn, scopeBar, listBox), [
+      el("button", { type: "button", class: "btn", onClick: closeModal }, "关闭"),
+    ]);
+    paint();
+    searchIn.focus();
+  }
+
+  function extractAutoTitlePayloadFromGraph(nodes = [], currentName = "", excludeDocId = "", extraExisting = null) {
+    const list = Array.isArray(nodes) ? nodes : [];
+    const novelBook = list.find((n) => n.type === "novel_book");
+    const novelSrc = list.find((n) => n.type === "novel_source");
+    const novelBible = list.find((n) => n.type === "novel_bible");
+    const novelDir = list.find((n) => n.type === "novel_director");
+    const persona = list.find((n) => n.type === "persona");
+    const topicsNode = list.find((n) => n.type === "topics");
+    const batchNode = list.find((n) => n.type === "batch_runner");
+    const copyNodes = list.filter((n) => n.type === "copy");
+
+    const kind = (novelBook || novelSrc || novelBible || novelDir)
+      ? "novel_promo"
+      : ((persona || topicsNode || batchNode) ? "xhs_batch" : "combo");
+
+    const themes = [];
+    for (const n of list) {
+      if (n.type === "parameters" && Array.isArray(n.fields?.theme)) {
+        for (const t of n.fields.theme) {
+          const s = String(t || "").trim();
+          if (s && themes.length < 5) themes.push(s.slice(0, 60));
+        }
+      } else if (n.type === "prompt" && n.text) {
+        const s = String(n.text || "").trim();
+        if (s && themes.length < 5) themes.push(s.slice(0, 60));
+      }
+    }
+    if (!themes.length && list === state.graph?.nodes && state.assistantPrompt) {
+      themes.push(String(state.assistantPrompt).trim().slice(0, 60));
+    }
+
+    const topics = [];
+    if (novelSrc?.episodes?.length) {
+      for (const ep of novelSrc.episodes) {
+        const tp = String(ep?.topic || "").trim();
+        if (tp && topics.length < 5) topics.push(tp.slice(0, 48));
+      }
+    }
+    if (topicsNode?.items?.length) {
+      for (const it of topicsNode.items) {
+        const tp = String(it?.topic || "").trim();
+        if (tp && topics.length < 5) topics.push(tp.slice(0, 48));
+      }
+    }
+
+    const characters = (novelBible?.characters || [])
+      .map((c) => String(c?.name || "").trim())
+      .filter(Boolean)
+      .slice(0, 5);
+
+    const modelRef = novelSrc?.modelRef
+      || novelDir?.copyModelRef
+      || topicsNode?.modelRef
+      || batchNode?.copyModelRef
+      || copyNodes[0]?.modelRef
+      || state.assistantModelRef
+      || modRes?.sceneModels?.canvas
+      || modRes?.defaultTextModel
+      || "";
+
+    const cleanNovelTitle = String(novelBook?.novelTitle || novelSrc?.novelTitle || novelBible?.novelTitle || "")
+      .replace(/[《》「」『』]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    const existingNames = Array.isArray(extraExisting)
+      ? extraExisting.slice(0, 12)
+      : docs
+          .filter((d) => d.id !== (excludeDocId || state.docId) && d.name && !isPlaceholderCanvasTitle(d.name))
+          .map((d) => d.name)
+          .slice(0, 12);
+
+    return {
+      kind,
+      currentName: currentName || "",
+      novelTitle: cleanNovelTitle,
+      sliceLabel: String(novelSrc?.sliceLabel || "").trim(),
+      genre: String(novelBible?.genre || "").trim(),
+      worldSummary: String(novelBible?.worldSummary || "").trim(),
+      characters,
+      personaName: String(persona?.name || "").trim(),
+      personaNiche: String(persona?.niche || "").trim(),
+      topics,
+      themes,
+      copyRequirement: String(copyNodes[0]?.requirement || "").trim(),
+      existingNames,
+      modelRef,
+    };
+  }
+
+  function buildCanvasAutoTitlePayload() {
+    return extractAutoTitlePayloadFromGraph(state.graph?.nodes || [], state.name || "", state.docId || "");
+  }
+
+  function buildCanvasDocDataPayload() {
+    return {
+      format: 2,
+      nodes: state.graph.nodes,
+      edges: state.graph.edges,
+      view: state.view,
+      panX: state.panX,
+      panY: state.panY,
+      scale: state.scale,
+      executed: Boolean(state.executed),
+      aiNamed: Boolean(state.docId && state.aiNamedDocIds instanceof Set && state.aiNamedDocIds.has(state.docId)),
+      ...(state.projectDir ? { projectDir: state.projectDir } : {}),
+      ...(state.outputRelDir ? { outputRelDir: state.outputRelDir } : {}),
+      ...(state.assistantRecommendedStyles?.length ? { recommendedStyles: state.assistantRecommendedStyles } : {}),
+    };
+  }
+
+  function openSaveDialog() {
+    const defaultName = state.name || "未命名画布";
+    const nameInput = el("input", { class: "input", value: defaultName, placeholder: "例如：凡人修仙传·韩立出山", style: { flex: "1" } });
+    const aiSuggestBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm",
+      title: "让 AI 根据画布实际内容起一个可区分的名字（AI 不可用时保留原名）",
+      onClick: async () => {
+        aiSuggestBtn.disabled = true;
+        aiSuggestBtn.textContent = "✨ 起名中…";
+        try {
+          const res = await api("POST", "/api/canvas/auto-title", buildCanvasAutoTitlePayload());
+          if (res?.source === "ai" && res?.title) {
+            nameInput.value = res.title;
+            nameInput.focus();
+            nameInput.select();
+          } else {
+            toast("AI 暂不可用，已保留当前名称");
+          }
+        } catch (err) {
+          toast(err?.message || "AI 暂不可用，已保留当前名称");
+        } finally {
+          aiSuggestBtn.disabled = false;
+          aiSuggestBtn.textContent = "✨ AI 缩略起名";
+        }
+      },
+    }, "✨ AI 缩略起名");
+    showModal("保存画布", el("div", { class: "col", style: { gap: "8px", minWidth: "min(420px, 84vw)" } },
+      el("div", { class: "row", style: { gap: "6px", alignItems: "center" } }, nameInput, aiSuggestBtn),
+      el("span", { class: "muted", style: { fontSize: "11.5px" } }, "执行过的画布会自动保存；也可随时在顶部标题栏或「📂 打开」菜单中重命名、打开或删除。")
+    ), [
+      el("button", { type: "button", class: "btn", onClick: closeModal }, "取消"),
+      el("button", {
+        type: "button",
+        class: "btn btn-primary",
+        onClick: async () => {
+          const trimmed = nameInput.value.trim();
+          state.name = trimmed || "未命名画布";
+          state.nameManual = Boolean(trimmed && !isPlaceholderCanvasTitle(trimmed));
+          closeModal();
+          await saveCanvas();
+        },
+      }, "保存"),
+    ]);
+    nameInput.focus();
+    nameInput.select();
+  }
+
+  let activeSaveChain = Promise.resolve();
+
+  async function saveCanvas({ silent = false, auto = false } = {}) {
+    const run = async () => {
+      try {
+        const res = await api("PUT", `/api/docs/canvas/${encodeURIComponent(state.docId || "new")}`, {
+          name: state.name || "未命名画布",
+          data: buildCanvasDocDataPayload(),
+        });
+        state.docId = res.doc.id;
+        try {
+          const savedData = typeof res.doc.data === "string" ? JSON.parse(res.doc.data) : (res.doc.data || {});
+          if (typeof savedData.outputRelDir === "string" && savedData.outputRelDir.trim()) {
+            state.outputRelDir = savedData.outputRelDir.trim();
+          }
+          state.projectDir = typeof savedData.projectDir === "string" ? savedData.projectDir.trim() : "";
+        } catch {}
+        state.dirty = false;
+        state.lastSnapshot = JSON.stringify({ name: state.name, graph: state.graph });
+        docs = (await api("GET", "/api/docs/canvas").catch(() => ({ items: docs }))).items || [];
+        if (projectState.active) projectState.active.canvasCount = docs.length;
+        syncRecentBtnLabel();
+        updateStatusAndSummaries();
+        if (!silent) toast("画布已保存到本地");
+        else if (auto && saveDot) {
+          saveDot.title = "已自动保存";
+          saveDot.setAttribute("aria-label", "已自动保存");
+        }
+        return res.doc;
+      } catch (e) {
+        if (!silent) toast(e.message);
+        return null;
+      }
+    };
+    const next = activeSaveChain.then(run, run);
+    activeSaveChain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  async function requestCanvasAIShortTitle({ targetDocId = "", force = false, showToast = false } = {}) {
+    const docIdAtStart = targetDocId || state.docId || "";
+    if (!force && state.nameManual) return null;
+    if (!force && docIdAtStart && state.aiNamedDocIds instanceof Set && state.aiNamedDocIds.has(docIdAtStart)) {
+      return null;
+    }
+    const payload = buildCanvasAutoTitlePayload();
+    try {
+      const res = await api("POST", "/api/canvas/auto-title", payload);
+      if (res?.source !== "ai") {
+        // AI unreachable/failed -> preserve the existing/old name untouched (#319).
+        if (showToast) toast("AI 暂不可用，已保留当前名称");
+        return null;
+      }
+      const shortTitle = String(res?.title || "").trim();
+      if (!shortTitle) return null;
+      if (docIdAtStart && state.aiNamedDocIds instanceof Set) {
+        state.aiNamedDocIds.add(docIdAtStart);
+      }
+      const sameDoc = !docIdAtStart || state.docId === docIdAtStart;
+      if (sameDoc && (force || !state.nameManual)) {
+        state.name = shortTitle;
+        if (force) state.nameManual = true;
+        if (document.activeElement !== titleIn) titleIn.value = shortTitle;
+        if (state.docId) {
+          await saveCanvas({ silent: true, auto: true });
+        } else {
+          updateStatusAndSummaries();
+        }
+      } else if (docIdAtStart && !sameDoc) {
+        // User already switched away while AI was naming; rename that saved doc directly in SQLite.
+        try {
+          const got = await api("GET", `/api/docs/canvas/${encodeURIComponent(docIdAtStart)}`);
+          if (got?.doc) {
+            const parsedData = typeof got.doc.data === "string" ? JSON.parse(got.doc.data) : (got.doc.data || {});
+            parsedData.aiNamed = true;
+            await api("PUT", `/api/docs/canvas/${encodeURIComponent(docIdAtStart)}`, {
+              name: shortTitle,
+              data: parsedData,
+            });
+            docs = (await api("GET", "/api/docs/canvas").catch(() => ({ items: docs }))).items || [];
+            syncRecentBtnLabel();
+          }
+        } catch {}
+      }
+      if (showToast) {
+        toast(`已为画布起名：「${shortTitle}」`);
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function autoSaveExecutedCanvas({ reason = "", triggerAIName = true } = {}) {
+    state.executed = true;
+    const saved = await saveCanvas({ silent: true, auto: true });
+    const savedId = saved?.id || state.docId || "";
+    if (triggerAIName && savedId && !state.nameManual && !(state.aiNamedDocIds instanceof Set && state.aiNamedDocIds.has(savedId))) {
+      void requestCanvasAIShortTitle({ targetDocId: savedId, force: false, showToast: false });
+    }
+    return saved;
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {}
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } finally { ta.remove(); }
+  }
+
+  async function runCopyNode(copyNode) {
+    if (!copyNode || state.copyRunningIds.has(copyNode.id)) return;
+    const exp = expandCopyNode(copyNode);
+    if (exp.error && !copyNode.requirement?.trim()) {
+      toast(exp.error);
+      return;
+    }
+    state.copyRunningIds.add(copyNode.id);
+    renderWorkspace();
+    try {
+      const copyPromptSig = canvasItemsPromptSig(exp.items);
+      const copyBaseName = (state.nameManual || (state.autoTitlePromptSig && copyPromptSig === state.autoTitlePromptSig))
+        ? state.name
+        : "";
+      const effectiveCopyTitle = deriveCanvasRunTitle(copyBaseName, exp.items, [], copyBaseName ? state.assistantPrompt : "");
+      const res = await api("POST", "/api/canvas/copy", {
+        platform: copyNode.platform || "xiaohongshu",
+        tone: copyNode.tone || "干货种草",
+        title: effectiveCopyTitle,
+        requirement: copyNode.requirement || "",
+        modelRef: state.assistantModelRef || copyNode.modelRef || readModelPref("canvas", "text") || modRes.sceneModels?.canvas || modRes.defaultTextModel || "",
+        skillIds: Array.isArray(copyNode.skillIds) ? copyNode.skillIds : [],
+        items: exp.items,
+      });
+      const titles = Array.isArray(res.titles) && res.titles.length ? res.titles : [effectiveCopyTitle || "新图文笔记"];
+      copyNode.result = {
+        platform: res.platform || copyNode.platform || "xiaohongshu",
+        titles,
+        selectedTitleIdx: 0,
+        activeTitle: titles[0] || "",
+        content: String(res.content || ""),
+        tags: Array.isArray(res.tags) ? res.tags : [],
+        model: res.model || res.harnessName || "",
+        usedSkills: Array.isArray(res.usedSkills) ? res.usedSkills : [],
+      };
+      recordEdit(true);
+      void autoSaveExecutedCanvas({ reason: "copy_node" });
+      toast(`「${copyNode.title || "文案生成"}」已生成 ${titles.length} 个备选标题与正文`);
+      schedulePostSync();
+    } catch (e) {
+      toast(e.message || "文案生成失败");
+    } finally {
+      state.copyRunningIds.delete(copyNode.id);
+      renderWorkspace();
+    }
+  }
+
+  async function runAllOutputs() {
+    const batchRunners = state.graph.nodes.filter((n) => n.type === "batch_runner" || n.type === "novel_director");
+    const outNodes = state.graph.nodes.filter((n) => n.type === "output");
+    const copyNodes = state.graph.nodes.filter((n) => n.type === "copy");
+    if (batchRunners.length && !outNodes.length) {
+      await xhsBatch.startOrSyncBatch(batchRunners[0]);
+      return;
+    }
+    const validOuts = outNodes.filter((n) => {
+      const e = expandOutputNode(n);
+      return !e.error && e.items.length > 0;
+    });
+    const validCopies = copyNodes.filter((n) => {
+      const e = expandCopyNode(n);
+      return (!e.error && e.items.length > 0) || Boolean(n.requirement?.trim());
+    });
+    if (!validOuts.length && !validCopies.length) {
+      const firstOut = primaryOutputNode();
+      if (firstOut) {
+        await runOutputNode(firstOut, false);
+      } else if (copyNodes[0]) {
+        await runCopyNode(copyNodes[0]);
+      } else {
+        toast("请先添加并连接「批量出图」或「文案生成」节点");
+      }
+      return;
+    }
+    const tasks = [
+      ...validOuts.map((n) => runOutputNode(n, false)),
+      ...validCopies.map((n) => runCopyNode(n)),
+    ];
+    await Promise.allSettled(tasks);
+  }
+
+  async function runOutputNode(outNode, confirmed) {
+    const exp = expandOutputNode(outNode);
+    if (exp.error || !exp.items.length) {
+      toast(exp.error || "请先连接包含有效主题、画风或参考图的节点");
+      return;
+    }
+    await runItems(exp.items, confirmed, outNode);
+  }
+
+  function dedupeCanvasGenerateItems(items) {
+    const seen = new Set();
+    const unique = [];
+    for (const it of items || []) {
+      const sig = JSON.stringify([
+        String(it?.theme || "").trim(),
+        String(it?.text || "").trim(),
+        String(it?.style || "").trim(),
+        String(it?.style2 || "").trim(),
+        String(it?.layout || "").trim(),
+        String(it?.color || "").trim(),
+        String(it?.tone || "").trim(),
+        String(it?.mood || "").trim(),
+        String(it?.ratio || "").trim(),
+        String(it?.mode || "").trim(),
+        String(it?.extra || "").trim(),
+        Array.isArray(it?.refs) ? it.refs : [],
+      ]);
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        unique.push(it);
+      }
+    }
+    return unique;
+  }
+
+  async function runItems(items, confirmed, outNode = null, batchConfirmed = false) {
+    if (!items.length) return;
+    const targetOut = outNode || primaryOutputNode();
+    const effModel = state.modelRef || targetOut?.modelRef;
+    const effRes = RESOLUTIONS.includes(targetOut?.resolution) ? targetOut.resolution : "1k";
+    if (!confirmed && !batchConfirmed) {
+      const uniqueItems = dedupeCanvasGenerateItems(items);
+      const dupCount = items.length - uniqueItems.length;
+      if (dupCount > 0 && (items.length >= 8 || dupCount >= 4)) {
+        showModal(
+          "检测到重复出图组合",
+          el("div", { class: "col", style: { gap: "8px" } },
+            el("p", { style: { margin: 0 } }, `本次预计生成 ${items.length} 张图片，但其中有 ${dupCount} 张与其它组合完全重复（去重后仅 ${uniqueItems.length} 张）。`),
+            el("p", { class: "muted", style: { margin: 0, fontSize: "12.5px" } }, "常见原因是多组参数处于「笛卡尔乘积」模式，或出图节点的「每组重复」大于 1。建议先去重再生成。")
+          ),
+          [
+            el("button", { type: "button", class: "btn", onClick: closeModal }, "取消"),
+            el("button", { type: "button", class: "btn", onClick: () => { closeModal(); runItems(items, false, targetOut, true); } }, `仍生成全部 ${items.length} 张`),
+            el("button", { type: "button", class: "btn btn-primary", onClick: () => { closeModal(); runItems(uniqueItems, false, targetOut, true); } }, `去重后生成 ${uniqueItems.length} 张`),
+          ]
+        );
+        return;
+      }
+      if (items.length >= 16) {
+        showModal(
+          "大批量出图确认",
+          el("p", { style: { margin: 0 } }, `本次预计批量生成 ${items.length} 张图片（${effRes.toUpperCase()}）。如果预期张数没这么多，请取消后将多参数卡切换为「按顺序一一配对」。`),
+          [
+            el("button", { type: "button", class: "btn", onClick: closeModal }, "取消"),
+            el("button", { type: "button", class: "btn btn-primary", onClick: () => { closeModal(); runItems(items, false, targetOut, true); } }, `确认生成 ${items.length} 张`),
+          ]
+        );
+        return;
+      }
+    }
+    if (preflightGeneratePermissions({
+      modelRef: effModel,
+      items,
+      styles: catalog.styles,
+      layouts: catalog.layouts,
+      actionLabel: "继续生成",
+      onUnlocked: () => {
+        renderWorkspace();
+        runItems(items, confirmed, targetOut, true);
+      },
+    })) {
+      return;
+    }
+    try {
+      const copyNodes = state.graph.nodes.filter((n) => n.type === "copy");
+      const curPromptSig = canvasItemsPromptSig(items);
+      const runBaseName = (state.nameManual || (state.autoTitlePromptSig && curPromptSig === state.autoTitlePromptSig))
+        ? state.name
+        : "";
+      const runTitle = deriveCanvasRunTitle(runBaseName, items, copyNodes, runBaseName ? state.assistantPrompt : "");
+      if (runTitle && (!state.nameManual || isPlaceholderCanvasTitle(state.name))) {
+        state.name = runTitle;
+        state.nameManual = false;
+        state.autoTitlePromptSig = curPromptSig;
+        updateStatusAndSummaries();
+      }
+      const res = await api("POST", "/api/generate", {
+        mode: "canvas",
+        title: runTitle,
+        groupId: state.docId || state.workspaceKey || "",
+        groupTitle: state.name || runTitle || "画布工作流",
+        outputRelDir: state.outputRelDir || "",
+        modelRef: effModel,
+        resolution: effRes,
+        confirmed,
+        items,
+      });
+      if (res.needConfirm) {
+        showModal("画布组合费用确认", el("p", null, `本次将批量生成 ${res.count} 张图片（${effRes.toUpperCase()}），预计 ${money(res.totalCents)}。确认执行？`), [
+          el("button", { type: "button", class: "btn", onClick: closeModal }, "取消"),
+          el("button", { type: "button", class: "btn btn-primary", onClick: () => { closeModal(); runItems(items, true, targetOut, true); } }, "确认生成"),
+        ]);
+        return;
+      }
+      const prevOutputRelDir = state.outputRelDir || "";
+      if (res.outputRelDir) state.outputRelDir = res.outputRelDir;
+      if (res.dir) state.outputDir = res.dir;
+      if (state.docId && state.outputRelDir && state.outputRelDir !== prevOutputRelDir) {
+        // Persist bound workflow folder silently so reopening this canvas keeps using the same folder (#263).
+        void api("PUT", `/api/docs/canvas/${encodeURIComponent(state.docId)}`, {
+          name: state.name || "未命名画布",
+          data: {
+            format: 2,
+            nodes: state.graph.nodes,
+            edges: state.graph.edges,
+            view: state.view,
+            panX: state.panX,
+            panY: state.panY,
+            scale: state.scale,
+            outputRelDir: state.outputRelDir,
+            ...(state.assistantRecommendedStyles?.length ? { recommendedStyles: state.assistantRecommendedStyles } : {}),
+          },
+        }).catch(() => {});
+      }
+      const runObj = { ...res.run, images: res.images || [] };
+      if (!(state.ownedRunIds instanceof Set)) state.ownedRunIds = new Set();
+      state.ownedRunIds.add(runObj.id);
+      upsertRun(runObj);
+      state.activeRun = runObj;
+      if (targetOut) targetOut.runId = runObj.id;
+      renderWorkspace();
+      void autoSaveExecutedCanvas({ reason: "generate_items" });
+      toast(`已提交 ${items.length} 张组合生图（${effRes.toUpperCase()}），完成后可在节点或「作品」查看`);
+    } catch (e) {
+      if (maybeHandleAssetLockedError(e, {
+        styles: catalog.styles,
+        layouts: catalog.layouts,
+        actionLabel: "继续生成",
+        onUnlocked: () => {
+          renderWorkspace();
+          runItems(items, confirmed, targetOut);
+        },
+      })) {
+        return;
+      }
+      if (!maybeHandleInsufficientCashError(e, {
+        resolution: effRes,
+        onSwitchTo1k: () => {
+          if (targetOut) targetOut.resolution = "1k";
+          renderWorkspace();
+          runItems(items, false, targetOut);
+        },
+      })) {
+        toast(e.message);
+      }
+    }
+  }
+
+  function openTemplatesModal() {
+    const body = el("div", { class: "col", style: { gap: "8px", maxHeight: "56vh", overflowY: "auto" } });
+    const entries = [
+      ...builtins.map((tpl) => ({ tpl, isBuiltin: true })),
+      ...userTpls.map((tpl) => ({ tpl, isBuiltin: false })),
+    ];
+    entries.forEach(({ tpl, isBuiltin }) => {
+      const data = typeof tpl.data === "string" ? JSON.parse(tpl.data) : (tpl.data || tpl);
+      const hasRef = (data.nodes || []).some((n) => n.type === "reference");
+      const hasCopy = (data.nodes || []).some((n) => n.type === "copy");
+      const hasBatch = (data.nodes || []).some((n) => n.type === "batch_runner");
+      const hasNovel = (data.nodes || []).some((n) => n.type === "novel_director");
+      body.appendChild(el("div", { class: "card row", style: { justifyContent: "space-between", padding: "10px 12px", gap: "10px" } },
+        el("div", { class: "col", style: { gap: "3px", minWidth: "0" } },
+          el("div", { class: "row", style: { gap: "6px", flexWrap: "wrap" } },
+            el("strong", null, tpl.name),
+            hasNovel ? el("span", { class: "badge badge-accent" }, "📖 小说推文") : null,
+            hasBatch ? el("span", { class: "badge badge-accent" }, "📕 批量小红书") : null,
+            hasCopy ? el("span", { class: "badge badge-ok" }, "配图 + 文案") : null,
+            hasRef ? el("span", { class: "badge badge-accent" }, "含参考图") : null
+          ),
+          el("span", { class: "muted", style: { fontSize: "12px" } }, data.desc || `包含 ${(data.nodes || []).length} 个节点`)
+        ),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-primary",
+          style: { flexShrink: "0" },
+          onClick: () => {
+            state.docId = "";
+            resetCanvasRuntimeScope();
+            state.outputRelDir = "";
+            state.outputDir = "";
+            state.executed = false;
+            state.name = tpl.name;
+            state.nameManual = false;
+            state.autoTitlePromptSig = "";
+            state.fallbackStyle = "";
+            let graph = normalizeGraphData(data, catalog, recipes);
+            if (isBuiltin) graph = randomizeTemplateStyles(graph, catalog);
+            state.onboardingActive = false;
+            state.materializing = false;
+            state.graph = ensurePostNode(graph);
+            if (state.activePanel === "assistant") state.activePanel = "";
+            closeModal();
+            recordEdit(true);
+            setTimeout(fitView, 20);
+            toast("已套用模板：" + tpl.name);
+          },
+        }, "套用模板")
+      ));
+    });
+    showModal("工作流模板库", body, [el("button", { type: "button", class: "btn", onClick: closeModal }, "关闭")]);
+  }
+
+  // ==================== SSE Live Updates (Multi-Run & Embedded Output Cards) ====================
+  const unsub = onEvent(async (msg) => {
+    if (!root.isConnected) {
+      if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
+      }
+      document.removeEventListener("click", onDocClick);
+      unbindPaste();
+      canvasArchitect.clearAnimTimers();
+      xhsBatch.closeReviewStudio();
+      novelPromo.closeBibleStudio();
+      unsub();
+      return;
+    }
+    if (msg.type === "xhs_batch") {
+      xhsBatch.handleBatchSSE(msg.data);
+      return;
+    }
+    if (msg.type === "novel_autopilot_event") {
+      novelPromo.handleAutopilotSSE(msg.data);
+      return;
+    }
+    if (msg.type === "image" || msg.type === "job" || msg.type === "run") {
+      novelPromo.handleJobSSE(msg);
+    }
+    const rid = msg.data?.runId || msg.data?.id;
+    const isTracked = rid && (
+      state.runsById.has(rid)
+      || state.activeRun?.id === rid
+      || state.graph.nodes.some((n) => n.type === "output" && n.runId === rid)
+    );
+    if ((msg.type === "image" || msg.type === "job" || msg.type === "run") && isTracked) {
+      try {
+        const detail = await api("GET", `/api/works/${encodeURIComponent(rid)}`);
+        if (detail?.run) {
+          upsertRun(detail.run);
+          renderWorkspace();
+          schedulePostSync();
+        }
+      } catch {}
+    }
+  });
+
+  renderWorkspace();
+  if (state.onboardingActive) canvasArchitect.paint({ focusInput: true });
+  if (state.docId) hydrateLoadedCanvasRuntime();
+}

@@ -1,0 +1,1131 @@
+package server
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	_ "image/gif"
+	"image/jpeg"
+	"image/png"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yang0/handraw-client/internal/jobs"
+	"github.com/yang0/handraw-client/internal/settings"
+	"github.com/yang0/handraw-client/internal/site"
+	"github.com/yang0/handraw-client/internal/store"
+	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
+)
+
+func (s *Server) works(w http.ResponseWriter, r *http.Request) (any, error) {
+	q := r.URL.Query()
+	list, total, err := s.DB.ListRuns(store.RunQuery{
+		Search:    q.Get("q"),
+		Mode:      q.Get("mode"),
+		Starred:   q.Get("starred") == "1",
+		Published: q.Get("published"),
+		GroupID:   q.Get("groupId"),
+		Status:    q.Get("status"),
+		HasImages: q.Get("hasImages") == "1",
+		Limit:     qint(r, "limit", 48),
+		Offset:    qint(r, "offset", 0),
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		normalizeRunDisplayTitle(&list[i])
+	}
+	return map[string]any{"items": list, "total": total}, nil
+}
+
+func (s *Server) work(w http.ResponseWriter, r *http.Request) (any, error) {
+	id := r.PathValue("id")
+	run, err := s.DB.GetRun(id)
+	if err != nil {
+		return nil, err
+	}
+	normalizeRunDisplayTitle(&run)
+	// Walk parent chain upward and collect direct/descendant edits for version timeline.
+	versions := []store.Run{}
+	seen := map[string]bool{}
+	cur := run
+	for cur.ParentID != "" && !seen[cur.ParentID] {
+		seen[cur.ParentID] = true
+		p, err := s.DB.GetRun(cur.ParentID)
+		if err != nil {
+			break
+		}
+		versions = append([]store.Run{p}, versions...)
+		cur = p
+	}
+	versions = append(versions, run)
+	all, _, _ := s.DB.ListRuns(store.RunQuery{Limit: 200})
+	for _, cand := range all {
+		if cand.ParentID == run.ID && !seen[cand.ID] {
+			seen[cand.ID] = true
+			versions = append(versions, cand)
+		}
+	}
+	for i := range versions {
+		normalizeRunDisplayTitle(&versions[i])
+	}
+	s.reconcileSitePublishedWork(r.Context(), &run)
+	resolved := s.resolveRunRecipe(run, versions)
+	isDirect := isDirectPromptRun(run, resolved)
+	return map[string]any{"run": run, "versions": versions, "resolvedRecipe": resolved, "isDirectPrompt": isDirect}, nil
+}
+
+// collectRunSiteRefs returns task/request/generation IDs linking a local run
+// back to website studio_generations rows (#86).
+func collectRunSiteRefs(run store.Run) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	add(run.RemoteRunID)
+	for _, im := range run.Images {
+		add(im.RemoteTaskID)
+		if len(im.Meta) > 0 {
+			var spec jobs.Spec
+			if json.Unmarshal(im.Meta, &spec) == nil {
+				add(spec.RequestID)
+			}
+		}
+	}
+	return out
+}
+
+// reconcileSitePublishedWork checks whether a site-generated run already has an
+// auto-published work on the website and backfills local published_work_id (#86).
+// Skips failed/unsubmitted images that have no RemoteTaskID and negative-caches
+// terminal misses so repeated views never spam GET /api/studio/tasks 404s (#192).
+func (s *Server) reconcileSitePublishedWork(ctx context.Context, run *store.Run) {
+	if run == nil || run.PublishedWorkID != "" || run.Source != "site" || s.Site == nil || !s.Site.LoggedIn() {
+		return
+	}
+	missKey := "reconcile_miss:" + run.ID
+	if _, ok := s.getMarketCache(missKey, 10*time.Minute); ok {
+		return
+	}
+	type probe struct{ taskID, reqID string }
+	var probes []probe
+	seen := map[string]bool{}
+	addProbe := func(tid, rid string) {
+		tid, rid = strings.TrimSpace(tid), strings.TrimSpace(rid)
+		if tid == "" && rid == "" {
+			return
+		}
+		k := tid + "|" + rid
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		probes = append(probes, probe{tid, rid})
+	}
+	for _, im := range run.Images {
+		// Only images that completed or actually received a remote task ID can
+		// have an auto-published work on the site. Failed/queued images without a
+		// RemoteTaskID (e.g. synchronous 400 insufficient_cash) never created one.
+		if im.RemoteTaskID == "" && im.Status != "done" {
+			continue
+		}
+		var spec jobs.Spec
+		if len(im.Meta) > 0 {
+			_ = json.Unmarshal(im.Meta, &spec)
+		}
+		addProbe(im.RemoteTaskID, spec.RequestID)
+	}
+	if run.RemoteRunID != "" {
+		addProbe(run.RemoteRunID, "")
+	}
+	if len(probes) == 0 {
+		return
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	for _, pr := range probes {
+		res, err := s.Site.Task(qctx, pr.taskID, pr.reqID)
+		if err != nil {
+			continue
+		}
+		if res.WorkID != "" {
+			workURL := firstStr(res.WorkURL, strings.TrimRight(s.Site.Base(), "/")+"/t/work-"+res.WorkID)
+			fields := map[string]any{
+				"published_work_id": res.WorkID,
+				"published_url":     workURL,
+			}
+			if res.GenID != "" && run.RemoteRunID == "" {
+				fields["remote_run_id"] = res.GenID
+				run.RemoteRunID = res.GenID
+			}
+			_ = s.DB.UpdateRun(run.ID, fields)
+			_ = jobs.WriteRunJSON(s.DB, run.ID)
+			run.PublishedWorkID = res.WorkID
+			run.PublishedURL = workURL
+			s.Emit("work_published", map[string]any{"runId": run.ID, "workId": res.WorkID, "url": workURL, "auto": true})
+			return
+		}
+	}
+	if run.Status == "done" || run.Status == "partial" || run.Status == "failed" {
+		s.setMarketCache(missKey, json.RawMessage(`1`))
+	}
+}
+
+func (s *Server) workPatch(w http.ResponseWriter, r *http.Request) (any, error) {
+	id := r.PathValue("id")
+	var body struct {
+		Title   *string         `json:"title"`
+		Starred *bool           `json:"starred"`
+		Meta    json.RawMessage `json:"meta"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	fields := map[string]any{}
+	if body.Title != nil {
+		fields["title"] = *body.Title
+	}
+	if body.Starred != nil {
+		fields["starred"] = *body.Starred
+	}
+	if len(body.Meta) > 0 {
+		fields["meta"] = body.Meta
+	}
+	if err := s.DB.UpdateRun(id, fields); err != nil {
+		return nil, err
+	}
+	_ = jobs.WriteRunJSON(s.DB, id)
+	return s.work(w, r)
+}
+
+func (s *Server) deleteRunByID(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return bad("缺少作品 ID")
+	}
+	run, err := s.DB.GetRun(id)
+	if err != nil {
+		return err
+	}
+	if err := s.DB.SoftDeleteRun(id); err != nil {
+		return err
+	}
+	s.RemoveAutoShareByTarget(id)
+	if run.Dir != "" {
+		trash := filepath.Join(settings.Get().WorksDir, ".trash", run.ID)
+		_ = os.MkdirAll(filepath.Dir(trash), 0o755)
+		remaining, _ := s.DB.CountActiveRunsInDir(run.Dir)
+		if jobs.IsSharedRunMeta(run.Meta) || remaining > 0 {
+			// Shared workflow or daily studio folder (#263): only move files belonging
+			// to this specific run into .trash so sibling runs remain untouched.
+			_ = os.MkdirAll(trash, 0o755)
+			cleanDir := filepath.Clean(run.Dir)
+			moveIfInside := func(p string) {
+				p = strings.TrimSpace(p)
+				if p == "" {
+					return
+				}
+				cleanP := filepath.Clean(p)
+				rel, rErr := filepath.Rel(cleanDir, cleanP)
+				if rErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+					return
+				}
+				dst := filepath.Join(trash, filepath.Base(cleanP))
+				if _, stErr := os.Stat(dst); stErr == nil {
+					dst = filepath.Join(trash, "t_"+filepath.Base(cleanP))
+				}
+				_ = os.Rename(cleanP, dst)
+			}
+			for _, im := range run.Images {
+				moveIfInside(im.Path)
+				moveIfInside(im.Thumb)
+			}
+			moveIfInside(jobs.RunJSONPath(run))
+		} else {
+			_ = os.Rename(run.Dir, trash)
+		}
+	}
+	s.Emit("run", map[string]any{"runId": id, "status": "deleted"})
+	return nil
+}
+
+func (s *Server) workDelete(w http.ResponseWriter, r *http.Request) (any, error) {
+	if err := s.deleteRunByID(r.PathValue("id")); err != nil {
+		return nil, err
+	}
+	return okv, nil
+}
+
+func (s *Server) worksBatchDelete(w http.ResponseWriter, r *http.Request) (any, error) {
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	if len(body.IDs) == 0 {
+		return nil, bad("请先选择要删除的作品记录")
+	}
+	seen := map[string]bool{}
+	deleted := 0
+	var failed []string
+	for _, raw := range body.IDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if err := s.deleteRunByID(id); err != nil {
+			failed = append(failed, id)
+			continue
+		}
+		deleted++
+	}
+	return map[string]any{
+		"ok":      true,
+		"deleted": deleted,
+		"failed":  failed,
+	}, nil
+}
+
+func (s *Server) restoreRunByID(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return bad("缺少作品 ID")
+	}
+	run, err := s.DB.GetRunAny(id)
+	if err != nil {
+		return err
+	}
+	if run.Dir != "" {
+		trash := filepath.Join(settings.Get().WorksDir, ".trash", run.ID)
+		if info, stErr := os.Stat(trash); stErr == nil && info.IsDir() {
+			if _, dirErr := os.Stat(run.Dir); os.IsNotExist(dirErr) {
+				_ = os.MkdirAll(filepath.Dir(run.Dir), 0o755)
+				_ = os.Rename(trash, run.Dir)
+			} else {
+				restoreOne := func(dst string, candidates ...string) {
+					dst = strings.TrimSpace(dst)
+					if dst == "" {
+						return
+					}
+					for _, src := range candidates {
+						if src == "" {
+							continue
+						}
+						if _, sErr := os.Stat(src); sErr == nil {
+							_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+							_ = os.Rename(src, dst)
+							return
+						}
+					}
+				}
+				for _, im := range run.Images {
+					if im.Path != "" {
+						restoreOne(im.Path, filepath.Join(trash, filepath.Base(im.Path)))
+					}
+					if im.Thumb != "" {
+						base := filepath.Base(im.Thumb)
+						restoreOne(im.Thumb, filepath.Join(trash, "t_"+base), filepath.Join(trash, base))
+					}
+				}
+				if rj := jobs.RunJSONPath(run); rj != "" {
+					restoreOne(rj, filepath.Join(trash, filepath.Base(rj)))
+				}
+				_ = os.Remove(trash)
+			}
+		}
+	}
+	if err := s.DB.RestoreRun(id); err != nil {
+		return err
+	}
+	s.Emit("run", map[string]any{"runId": id, "status": "restored"})
+	return nil
+}
+
+func (s *Server) worksRestore(w http.ResponseWriter, r *http.Request) (any, error) {
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	if len(body.IDs) == 0 {
+		return nil, bad("请先指定要恢复的作品 ID")
+	}
+	seen := map[string]bool{}
+	restored := 0
+	var failed []string
+	for _, raw := range body.IDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if err := s.restoreRunByID(id); err != nil {
+			failed = append(failed, id)
+			continue
+		}
+		restored++
+	}
+	return map[string]any{
+		"ok":       true,
+		"restored": restored,
+		"failed":   failed,
+	}, nil
+}
+
+func (s *Server) workOpenTrash(w http.ResponseWriter, r *http.Request) (any, error) {
+	trashRoot := filepath.Join(filepath.Clean(settings.Get().WorksDir), ".trash")
+	if err := os.MkdirAll(trashRoot, 0o755); err != nil {
+		return nil, err
+	}
+	if s.Host == nil {
+		return map[string]any{"ok": true, "path": trashRoot, "opened": false}, nil
+	}
+	if err := s.Host.OpenPath(trashRoot); err != nil {
+		if strings.Contains(err.Error(), "no desktop host") {
+			return map[string]any{"ok": true, "path": trashRoot, "opened": false}, nil
+		}
+		return nil, err
+	}
+	return map[string]any{"ok": true, "path": trashRoot, "opened": true}, nil
+}
+
+type workPublishOptions struct {
+	Title    string   `json:"title"`
+	Notes    string   `json:"notes"`
+	Price    int      `json:"price"`
+	ImageIDs []string `json:"imageIds"`
+	// WebP data URLs encoded by the UI (long edge <= 1024), keyed by image id.
+	Encoded map[string]string `json:"encoded"`
+	// Optional WebP data URLs for local reference images, keyed by localPath.
+	RefEncoded map[string]string `json:"refEncoded"`
+}
+
+func (s *Server) workPublish(w http.ResponseWriter, r *http.Request) (any, error) {
+	id := r.PathValue("id")
+	var body workPublishOptions
+	_ = decode(r, &body)
+	return s.publishWorkInternal(r.Context(), id, body)
+}
+
+func (s *Server) publishWorkInternal(ctx context.Context, id string, body workPublishOptions) (map[string]any, error) {
+	if s.Site == nil || !s.Site.LoggedIn() {
+		return nil, site.ErrNotLoggedIn
+	}
+	run, err := s.DB.GetRun(id)
+	if err != nil {
+		return nil, err
+	}
+	s.reconcileSitePublishedWork(ctx, &run)
+	if run.PublishedWorkID != "" {
+		return map[string]any{
+			"ok":               true,
+			"workId":           run.PublishedWorkID,
+			"url":              run.PublishedURL,
+			"deduped":          true,
+			"alreadyPublished": true,
+		}, nil
+	}
+	if run.PublishedInspirationID != "" {
+		return nil, bad("该图片已发布至社区灵感广场，同一张图片不可重复发布为社区作品")
+	}
+	if isDirectPromptRun(run, s.resolveRunRecipe(run, nil)) {
+		return nil, bad("该图片为提示词直出（未调用手绘 Skill，无画风配方），请发布至社区「灵感库」")
+	}
+	publishPromptBase, promptOK, promptReason := runPublishableWorkPrompt(run)
+	if !promptOK {
+		return nil, bad("该作品缺少可公开提示词（" + promptReason + "），请补充提示词后再发布")
+	}
+	body.Title = strings.TrimSpace(body.Title)
+	body.Notes = strings.TrimSpace(body.Notes)
+	if len([]rune(body.Title)) > 60 {
+		return nil, bad("作品标题最多 60 字")
+	}
+	if len([]rune(body.Notes)) > 2000 {
+		return nil, bad("创作说明最多 2000 字")
+	}
+	if body.Price < 1 {
+		return nil, bad("作品配方与提示词不支持免费查看，请选择 1 / 2 / 3 / 5 / 10 / 20 积分")
+	}
+	switch body.Price {
+	case 1, 2, 3, 5, 10, 20:
+	default:
+		return nil, bad("作品解锁积分须为允许档位（1 / 2 / 3 / 5 / 10 / 20）")
+	}
+
+	want := map[string]bool{}
+	for _, iid := range body.ImageIDs {
+		want[iid] = true
+	}
+	var selected []store.Image
+	for _, im := range run.Images {
+		if im.Status != "done" || im.Path == "" {
+			continue
+		}
+		if len(want) > 0 && !want[im.ID] {
+			continue
+		}
+		selected = append(selected, im)
+	}
+	if len(selected) == 0 {
+		return nil, bad("没有可发布的已完成图片")
+	}
+	if len(selected) > 12 {
+		selected = selected[:12]
+	}
+
+	var imagesPayload []map[string]any
+	for _, im := range selected {
+		dataURL, name, err := shareImage(im, body.Encoded[im.ID])
+		if err != nil {
+			return nil, err
+		}
+		raw, _ := base64.StdEncoding.DecodeString(dataURL[strings.Index(dataURL, ",")+1:])
+		sum := sha256.Sum256(raw)
+		imagesPayload = append(imagesPayload, map[string]any{
+			"name":    name,
+			"sha256":  hex.EncodeToString(sum[:]),
+			"dataUrl": dataURL,
+		})
+	}
+
+	extUUID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("handraw-run:"+run.ID)).String()
+	normalizeRunDisplayTitle(&run)
+	title := []rune(firstStr(body.Title, run.Title))
+	if len(title) > 60 {
+		title = title[:60]
+	}
+	payload := map[string]any{
+		"externalRunId":   extUUID,
+		"sourceRunId":     extUUID,
+		"requestId":       "skill-history-" + extUUID,
+		"originClient":    "skill",
+		"visibility":      "public",
+		"status":          "success",
+		"originalRequest": buildPublishRequestText(run, publishPromptBase, ""),
+		"images":          imagesPayload,
+		"title":           string(title),
+		"price":           body.Price,
+		"recipe":          s.publishRecipe(run),
+	}
+	if runRefs := extractRunRefMeta(run); len(runRefs) > 0 {
+		refSpecs, rErr := s.preparePublishRefSpecs(ctx, runRefs, body.RefEncoded)
+		if rErr != nil {
+			return nil, bad(rErr.Error())
+		}
+		if len(refSpecs) > 0 {
+			payload["refSpecs"] = refSpecs
+		}
+	}
+	if body.Notes != "" {
+		payload["notes"] = body.Notes
+	}
+	if run.RemoteRunID != "" {
+		payload["remoteRunId"] = run.RemoteRunID
+	}
+	if refs := collectRunSiteRefs(run); len(refs) > 0 {
+		payload["sourceTaskIds"] = refs
+	}
+	rawResp, err := s.Site.Send(ctx, "POST", "/api/v1/me/generations", payload)
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		WorkID   string   `json:"workId"`
+		WorkIds  []string `json:"workIds"`
+		CoverURL string   `json:"coverUrl"`
+		URL      string   `json:"url"`
+	}
+	_ = json.Unmarshal(rawResp, &res)
+	wid := res.WorkID
+	if wid == "" && len(res.WorkIds) > 0 {
+		wid = res.WorkIds[0]
+	}
+	workURL := res.URL
+	if workURL == "" {
+		workURL = s.Site.Base() + "/t/work-" + wid
+	}
+	fields := map[string]any{"published_work_id": wid, "published_url": workURL}
+	if body.Title != "" {
+		fields["title"] = body.Title
+	}
+	_ = s.DB.UpdateRun(run.ID, fields)
+	_ = jobs.WriteRunJSON(s.DB, run.ID)
+	s.Emit("work_published", map[string]any{"runId": run.ID, "workId": wid, "url": workURL, "price": body.Price})
+	return map[string]any{"ok": true, "workId": wid, "url": workURL, "price": body.Price}, nil
+}
+
+// shareMaxEdge caps uploaded showcase images to longest edge <= 1024px (WebP preferred, #91).
+const shareMaxEdge = 1024
+
+// shareImage returns the data URL uploaded for one image. The UI encodes WebP
+// (Go has no WebP encoder); when that is missing or invalid, a WebP original
+// within the size limit is sent as is, otherwise the original is downscaled
+// and sent as JPEG, which the site also accepts.
+func shareImage(im store.Image, encoded string) (string, string, error) {
+	base := strings.TrimSuffix(filepath.Base(im.Path), filepath.Ext(im.Path))
+	const prefix = "data:image/webp;base64,"
+	fits := func(raw []byte) bool {
+		if len(raw) < 12 || string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WEBP" || len(raw) > 12<<20 {
+			return false
+		}
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+		return err == nil && cfg.Width <= shareMaxEdge && cfg.Height <= shareMaxEdge
+	}
+	if strings.HasPrefix(encoded, prefix) {
+		if raw, err := base64.StdEncoding.DecodeString(encoded[len(prefix):]); err == nil && fits(raw) {
+			return encoded, base + ".webp", nil
+		}
+	}
+	raw, err := os.ReadFile(im.Path)
+	if err != nil {
+		return "", "", fmt.Errorf("读取图片失败：%w", err)
+	}
+	if fits(raw) {
+		return prefix + base64.StdEncoding.EncodeToString(raw), base + ".webp", nil
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return "", "", fmt.Errorf("无法解码图片 %s：%w", filepath.Base(im.Path), err)
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w > shareMaxEdge || h > shareMaxEdge {
+		if w >= h {
+			h, w = h*shareMaxEdge/w, shareMaxEdge
+		} else {
+			w, h = w*shareMaxEdge/h, shareMaxEdge
+		}
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, max(w, 1), max(h, 1)))
+	draw.Draw(dst, dst.Bounds(), &image.Uniform{color.White}, image.Point{}, draw.Src)
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 88}); err != nil {
+		return "", "", err
+	}
+	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), base + ".jpg", nil
+}
+
+// publishRecipe is the structured recipe sent with a shared work. Official
+// codes are public; the user's own resources are referenced only by their
+// website id, so their definitions never leave the machine through this path.
+func (s *Server) publishRecipe(run store.Run) map[string]any {
+	var rec struct {
+		StyleIDs []string `json:"styleIds"`
+		Style    string   `json:"style"`
+		Style2   string   `json:"style2"`
+		LayoutID string   `json:"layoutId"`
+		Layout   string   `json:"layout"`
+		Ratio    string   `json:"ratio"`
+		Color    string   `json:"color"`
+		Tone     string   `json:"tone"`
+		Colors   []string `json:"colors"`
+		Tones    []string `json:"tones"`
+	}
+	_ = json.Unmarshal(run.Recipe, &rec)
+	out := map[string]any{}
+	var styles, personal []string
+	seen := map[string]bool{}
+	addPersonal := func(kind, id string) {
+		d, err := s.DB.GetDoc(kind, id)
+		if err == nil && d.RemoteID != "" && !seen["r:"+d.RemoteID] && len(personal) < 4 {
+			seen["r:"+d.RemoteID] = true
+			personal = append(personal, d.RemoteID)
+		}
+	}
+	for _, id := range append(rec.StyleIDs, rec.Style, rec.Style2) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		switch {
+		case strings.HasPrefix(id, "mine:"):
+			addPersonal("style", id)
+		case !strings.HasPrefix(id, "MY-") && len(styles) < 2:
+			styles = append(styles, id)
+		}
+	}
+	if len(styles) > 0 {
+		out["styles"] = styles
+	}
+	if lay := strings.TrimSpace(firstStr(rec.LayoutID, rec.Layout)); lay != "" {
+		switch {
+		case strings.HasPrefix(lay, "mine:"):
+			addPersonal("layout", lay)
+		case !strings.HasPrefix(lay, "MY-"):
+			out["layout"] = lay
+		}
+	}
+	if rec.Ratio != "" {
+		out["ratio"] = rec.Ratio
+	}
+	nonEmpty := func(vals []string) []string {
+		var outv []string
+		for _, v := range vals {
+			if v = strings.TrimSpace(v); v != "" {
+				outv = append(outv, v)
+			}
+		}
+		return outv
+	}
+	if c := nonEmpty(append(rec.Colors, rec.Color)); len(c) > 0 {
+		out["colors"] = c
+	}
+	if t := nonEmpty(append(rec.Tones, rec.Tone)); len(t) > 0 {
+		out["tones"] = t
+	}
+	if len(personal) > 0 {
+		out["personalResources"] = personal
+	}
+	return out
+}
+
+// buildPublishRequestText follows AGENTS.md sharing rules: keep valid original prompt,
+// append only official 【画风：... 】【图型：... 】 tags (never leaking MY-* custom defs).
+func buildPublishRequestText(run store.Run, promptOverride, notes string) string {
+	base := strings.TrimSpace(firstStr(promptOverride, run.OriginalRequest, run.Title))
+	if notes = strings.TrimSpace(notes); notes != "" {
+		if base != "" {
+			base += "\n" + notes
+		} else {
+			base = notes
+		}
+	}
+	var rec struct {
+		StyleIDs []string `json:"styleIds"`
+		Style    string   `json:"style"`
+		Style2   string   `json:"style2"`
+		LayoutID string   `json:"layoutId"`
+		Layout   string   `json:"layout"`
+	}
+	_ = json.Unmarshal(run.Recipe, &rec)
+	var styles []string
+	for _, id := range append(rec.StyleIDs, rec.Style, rec.Style2) {
+		id = strings.TrimSpace(id)
+		if id != "" && !strings.HasPrefix(id, "MY-") && !strings.HasPrefix(id, "mine:") {
+			found := false
+			for _, ex := range styles {
+				if ex == id {
+					found = true
+				}
+			}
+			if !found {
+				styles = append(styles, id)
+			}
+		}
+	}
+	if len(styles) > 0 {
+		base += " 【画风：" + strings.Join(styles, "、") + " 】"
+	}
+	lay := strings.TrimSpace(firstStr(rec.LayoutID, rec.Layout))
+	if lay != "" && !strings.HasPrefix(lay, "MY-") && !strings.HasPrefix(lay, "mine:") {
+		base += "【图型：" + lay + " 】"
+	}
+	return base
+}
+
+func (s *Server) workExport(w http.ResponseWriter, r *http.Request) (any, error) {
+	id := r.PathValue("id")
+	run, err := s.DB.GetRun(id)
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Format string `json:"format"` // zip | xiaohongshu | png | jpg | webp
+		Dest   string `json:"dest"`
+		Reveal bool   `json:"reveal"`
+	}
+	_ = decode(r, &body)
+	if body.Format == "" {
+		body.Format = "zip"
+	}
+	exportDir := filepath.Join(settings.Get().WorksDir, "exports")
+	_ = os.MkdirAll(exportDir, 0o755)
+	if body.Dest != "" {
+		exportDir = body.Dest
+	}
+
+	var done []store.Image
+	for _, im := range run.Images {
+		if im.Status == "done" && im.Path != "" {
+			done = append(done, im)
+		}
+	}
+	if len(done) == 0 {
+		return nil, bad("没有可导出的已完成图片")
+	}
+
+	if body.Format == "zip" || body.Format == "xiaohongshu" {
+		outName := run.ID + "_" + body.Format + ".zip"
+		outPath := filepath.Join(exportDir, outName)
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for i, im := range done {
+			raw, err := os.ReadFile(im.Path)
+			if err != nil {
+				continue
+			}
+			if body.Format == "xiaohongshu" {
+				if xhs, err := fitRatio34JPEG(raw); err == nil {
+					f, _ := zw.Create(fmt.Sprintf("%02d.jpg", i+1))
+					_, _ = f.Write(xhs)
+					continue
+				}
+			}
+			f, _ := zw.Create(fmt.Sprintf("%02d%s", i+1, filepath.Ext(im.Path)))
+			_, _ = f.Write(raw)
+		}
+		if body.Format == "zip" {
+			metaPath := jobs.RunJSONPath(run)
+			b, err := os.ReadFile(metaPath)
+			if err != nil && metaPath != filepath.Join(run.Dir, "run.json") {
+				b, err = os.ReadFile(filepath.Join(run.Dir, "run.json"))
+			}
+			if err == nil {
+				f, _ := zw.Create("run.json")
+				_, _ = f.Write(b)
+			}
+		}
+		zw.Close()
+		if err := os.WriteFile(outPath, buf.Bytes(), 0o644); err != nil {
+			return nil, err
+		}
+		if body.Reveal && s.Host != nil {
+			_ = s.Host.OpenPath(outPath)
+		}
+		return map[string]any{
+			"ok":       true,
+			"path":     outPath,
+			"dir":      exportDir,
+			"fileName": filepath.Base(outPath),
+		}, nil
+	}
+
+	raw, err := os.ReadFile(done[0].Path)
+	if err != nil {
+		return nil, err
+	}
+	outPath := filepath.Join(exportDir, run.ID+"."+body.Format)
+	if converted, err := convertImageFormat(raw, body.Format); err == nil {
+		raw = converted
+	}
+	if err := os.WriteFile(outPath, raw, 0o644); err != nil {
+		return nil, err
+	}
+	if body.Reveal && s.Host != nil {
+		_ = s.Host.OpenPath(outPath)
+	}
+	return map[string]any{
+		"ok":       true,
+		"path":     outPath,
+		"dir":      exportDir,
+		"fileName": filepath.Base(outPath),
+	}, nil
+}
+
+func fitRatio34JPEG(raw []byte) ([]byte, error) {
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	const w, h = 1242, 1656 // 3:4 standard XiaoHongShu canvas
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	bg := color.RGBA{247, 243, 236, 255}
+	draw.Draw(dst, dst.Bounds(), &image.Uniform{bg}, image.Point{}, draw.Src)
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	scale := float64(w) / float64(sw)
+	if float64(h)/float64(sh) < scale {
+		scale = float64(h) / float64(sh)
+	}
+	nw, nh := int(float64(sw)*scale), int(float64(sh)*scale)
+	ox, oy := (w-nw)/2, (h-nh)/2
+	draw.CatmullRom.Scale(dst, image.Rect(ox, oy, ox+nw, oy+nh), src, b, draw.Over, nil)
+	var out bytes.Buffer
+	err = jpeg.Encode(&out, dst, &jpeg.Options{Quality: 92})
+	return out.Bytes(), err
+}
+
+func convertImageFormat(raw []byte, format string) ([]byte, error) {
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	switch format {
+	case "jpg", "jpeg":
+		err = jpeg.Encode(&out, src, &jpeg.Options{Quality: 92})
+	case "png":
+		err = png.Encode(&out, src)
+	default:
+		return raw, nil
+	}
+	return out.Bytes(), err
+}
+
+func pathWithinRoot(root, clean string) (string, bool) {
+	if strings.TrimSpace(root) == "" {
+		return "", false
+	}
+	rClean := filepath.Clean(root)
+	rel, err := filepath.Rel(rClean, clean)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	return rel, true
+}
+
+func (s *Server) workReveal(w http.ResponseWriter, r *http.Request) (any, error) {
+	run, err := s.DB.GetRun(r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Path string `json:"path"`
+	}
+	_ = decode(r, &body)
+	target := run.Dir
+	if p := strings.TrimSpace(body.Path); p != "" {
+		clean := filepath.Clean(p)
+		st := settings.Get()
+		_, inWorks := pathWithinRoot(st.WorksDir, clean)
+		_, inCanvas := pathWithinRoot(st.CanvasProjectDir, clean)
+		if !inCanvas {
+			for _, pd := range st.CanvasProjectDirs {
+				if _, ok := pathWithinRoot(pd, clean); ok {
+					inCanvas = true
+					break
+				}
+			}
+		}
+		if !inWorks && !inCanvas {
+			for _, ld := range st.LegacyWorksDirs {
+				if _, ok := pathWithinRoot(ld, clean); ok {
+					inWorks = true
+					break
+				}
+			}
+		}
+		if inWorks || inCanvas {
+			if _, stErr := os.Stat(clean); stErr == nil {
+				target = clean
+			}
+		}
+	}
+	return map[string]any{"ok": true, "path": target}, s.Host.OpenPath(target)
+}
+
+// workRevealDir opens a workflow, canvas project, or studio directory (#263, #461).
+// Rejects any path escaping allowed roots or targeting internal dot directories.
+func (s *Server) workRevealDir(w http.ResponseWriter, r *http.Request) (any, error) {
+	var body struct {
+		RelDir string `json:"relDir"`
+		Path   string `json:"path"`
+		Scope  string `json:"scope"`
+		Create bool   `json:"create"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	st := settings.Get()
+	worksRoot := filepath.Clean(st.WorksDir)
+	canvasRoot, hasCustomCanvasRoot := canvasProjectRoot(st)
+	isCanvasScope := strings.EqualFold(strings.TrimSpace(body.Scope), "canvas")
+
+	activeRoot := worksRoot
+	if isCanvasScope {
+		activeRoot = canvasRoot
+	}
+
+	var target string
+	if rel := strings.TrimSpace(body.RelDir); rel != "" {
+		cleanRel, ok := sanitizeRelDirPath(rel)
+		if !ok {
+			return nil, bad("目录路径不合法")
+		}
+		if isCanvasScope {
+			cleanRel = stripWorkflowLead(cleanRel)
+			if cleanRel == "" {
+				target = canvasRoot
+			} else {
+				target = filepath.Join(canvasRoot, cleanRel)
+			}
+		} else {
+			target = filepath.Join(worksRoot, cleanRel)
+		}
+	} else if p := strings.TrimSpace(body.Path); p != "" {
+		clean := filepath.Clean(p)
+		matchedRel := ""
+		matchedRoot := ""
+		if rel, ok := pathWithinRoot(worksRoot, clean); ok {
+			matchedRel = rel
+			matchedRoot = worksRoot
+		} else if hasCustomCanvasRoot {
+			if rel, ok := pathWithinRoot(canvasRoot, clean); ok {
+				matchedRel = rel
+				matchedRoot = canvasRoot
+			}
+		}
+		if matchedRoot == "" {
+			return nil, bad("只允许打开作品存储目录或画布项目目录内的文件夹")
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(matchedRel), "/") {
+			if strings.HasPrefix(seg, ".") && seg != "." {
+				return nil, bad("不允许打开内部隐藏目录")
+			}
+		}
+		activeRoot = matchedRoot
+		target = clean
+	} else {
+		target = activeRoot
+	}
+	if _, stErr := os.Stat(target); stErr != nil {
+		if body.Create {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return nil, err
+			}
+		} else {
+			// Fall back to parent or activeRoot if the specific folder hasn't been created yet.
+			parent := filepath.Dir(target)
+			if _, pErr := os.Stat(parent); pErr == nil {
+				if _, ok := pathWithinRoot(activeRoot, parent); ok {
+					target = parent
+				} else {
+					target = activeRoot
+				}
+			} else {
+				target = activeRoot
+			}
+		}
+	}
+	if s.Host == nil {
+		return map[string]any{"ok": true, "path": target}, nil
+	}
+	return map[string]any{"ok": true, "path": target}, s.Host.OpenPath(target)
+}
+
+func (s *Server) imageRetry(w http.ResponseWriter, r *http.Request) (any, error) {
+	if err := s.Jobs.Retry(r.PathValue("id")); err != nil {
+		return nil, bad(err.Error())
+	}
+	return okv, nil
+}
+
+func (s *Server) imageCancel(w http.ResponseWriter, r *http.Request) (any, error) {
+	if err := s.Jobs.Cancel(r.PathValue("id")); err != nil {
+		return nil, bad(err.Error())
+	}
+	return okv, nil
+}
+
+func (s *Server) imageCopy(w http.ResponseWriter, r *http.Request) (any, error) {
+	im, err := s.DB.GetImage(r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	if im.Path == "" {
+		return nil, bad("图片尚未生成完成")
+	}
+	return okv, s.Host.CopyImage(im.Path)
+}
+
+func (s *Server) queue(w http.ResponseWriter, r *http.Request) (any, error) {
+	active, err := s.DB.ActiveImages()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"active": active, "count": len(active)}, nil
+}
+
+// ---------- shared image helpers ----------
+
+func sniffImageExt(b []byte) string {
+	switch {
+	case bytes.HasPrefix(b, []byte{0x89, 'P', 'N', 'G'}):
+		return ".png"
+	case bytes.HasPrefix(b, []byte{0xFF, 0xD8}):
+		return ".jpg"
+	case len(b) > 12 && string(b[0:4]) == "RIFF" && string(b[8:12]) == "WEBP":
+		return ".webp"
+	case bytes.HasPrefix(b, []byte("GIF8")):
+		return ".gif"
+	case len(b) >= 12 && string(b[4:8]) == "ftyp":
+		brand := string(b[8:12])
+		if brand == "avif" || brand == "avis" {
+			return ".avif"
+		}
+		if brand == "heic" || brand == "heix" || brand == "mif1" {
+			return ".heic"
+		}
+	}
+	return ".png"
+}
+
+func imgName(idx int, b []byte) string {
+	return fmt.Sprintf("%02d%s", idx+1, sniffImageExt(b))
+}
+
+func inspectBytes(b []byte) (int, int, string, []byte) {
+	sum := sha256.Sum256(b)
+	w, h := 0, 0
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(b)); err == nil {
+		w, h = cfg.Width, cfg.Height
+	}
+	var thumb []byte
+	if src, _, err := image.Decode(bytes.NewReader(b)); err == nil {
+		bd := src.Bounds()
+		sw, sh := bd.Dx(), bd.Dy()
+		const max = 480
+		if sw > max || sh > max {
+			if sw >= sh {
+				sh = sh * max / sw
+				sw = max
+			} else {
+				sw = sw * max / sh
+				sh = max
+			}
+		}
+		dst := image.NewRGBA(image.Rect(0, 0, sw, sh))
+		draw.CatmullRom.Scale(dst, dst.Bounds(), src, bd, draw.Over, nil)
+		var out bytes.Buffer
+		if jpeg.Encode(&out, dst, &jpeg.Options{Quality: 82}) == nil {
+			thumb = out.Bytes()
+		}
+	}
+	return w, h, hex.EncodeToString(sum[:]), thumb
+}
+
+func inspectAndThumb(dir string, idx int, b []byte) (int, int, string, string) {
+	w, h, sha, thumb := inspectBytes(b)
+	tp := ""
+	if len(thumb) > 0 {
+		p := filepath.Join(dir, ".thumbs", fmt.Sprintf("%02d.jpg", idx+1))
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if os.WriteFile(p, thumb, 0o644) == nil {
+			tp = p
+		}
+	}
+	return w, h, sha, tp
+}
