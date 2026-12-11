@@ -1,0 +1,22 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+*cookie*
+*secret*
+
+# OS & Python cache
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+/output/
+
+# Large image assets (ignored to keep repo lightweight for GitHub & Gitee)
+hanfu-pose/assets/
